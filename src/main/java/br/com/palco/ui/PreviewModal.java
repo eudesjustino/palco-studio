@@ -174,12 +174,14 @@ public final class PreviewModal extends VBox {
         sendToShowButton.setOnAction(event -> {
             Video v = ctx.playback.previewVideoProperty().get();
             if (v != null) {
-                ctx.playback.playOnShow(v);
+                // O telão continua do mesmo ponto que o operador está vendo na
+                // prévia (fica sincronizado com a prévia), em vez de voltar ao início.
+                ctx.playback.playOnShow(v, previewStartPosition());
                 host.hideModal();
             }
         });
         sendToShowButton.disableProperty().bind(ctx.playback.previewVideoProperty().isNull());
-        Ui.tooltip(sendToShowButton, "Enviar o vídeo da prévia para a tela do show");
+        Ui.tooltip(sendToShowButton, "Enviar o vídeo da prévia para a tela do show, continuando do ponto em que a prévia está");
 
         HBox controls = new HBox(10, previewPlayButton, previewStop, Ui.hspacer(),
                 Icons.icon("volume", 17, Ui.MUTED), previewVolume, sendToShowButton);
@@ -192,6 +194,23 @@ public final class PreviewModal extends VBox {
     /** Superfície onde o VLC desenha a prévia. */
     public ImageView imageView() {
         return previewImage;
+    }
+
+    /**
+     * Ponto em que o show deve começar quando o vídeo vai da prévia para o
+     * telão: exatamente onde a prévia está. Se a prévia está no início ou já
+     * perto do fim, o show começa do início.
+     */
+    private long previewStartPosition() {
+        long time = ctx.playback.previewTimeProperty().get();
+        long length = ctx.playback.previewLengthProperty().get();
+        if (time < 2000) {
+            return 0;
+        }
+        if (length > 0 && time > length - 5000) {
+            return 0;
+        }
+        return time;
     }
 
     /** Chamado quando o modal é fechado (pelo X, Esc ou clique fora). */

@@ -1,5 +1,6 @@
 package br.com.palco.media;
 
+import javafx.animation.PauseTransition;
 import javafx.geometry.Rectangle2D;
 import javafx.scene.Cursor;
 import javafx.scene.Scene;
@@ -10,12 +11,14 @@ import javafx.scene.paint.Color;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
 import javafx.stage.StageStyle;
+import javafx.util.Duration;
 
 import java.util.List;
 
 /**
- * Janela de exibição do show: fullscreen, sem botões, sem barras e sem cursor.
- * Toda operação é feita pela tela do operador.
+ * Janela de exibição do show: tela cheia de verdade (cobre inclusive a barra de
+ * tarefas do Windows), sem botões, sem barras e sem cursor. Toda operação é
+ * feita pela tela do operador.
  */
 public final class ShowWindow {
     private final Stage stage;
@@ -23,6 +26,11 @@ public final class ShowWindow {
     private final Scene scene;
     private boolean cursorHidden = true;
     private boolean alwaysOnTopRequested = true;
+    /**
+     * Operador e show no mesmo monitor: o telão não fica "sempre no topo" para
+     * o operador não perder o acesso à janela do programa.
+     */
+    private boolean sameScreenAsOperator;
 
     public ShowWindow() {
         this.imageView = new ImageView();
@@ -39,8 +47,17 @@ public final class ShowWindow {
         this.stage.setTitle("Palco Studio · Tela do Show");
         this.stage.setFullScreenExitKeyCombination(KeyCombination.NO_MATCH);
         this.stage.setFullScreenExitHint("");
-        this.stage.setResizable(false);
+        // Sem setResizable(false): no Windows uma janela "não redimensionável"
+        // não ocupa a tela inteira em fullscreen e deixa a barra de tarefas à
+        // mostra. O tamanho é sempre o do monitor inteiro.
         this.stage.setOnCloseRequest(event -> event.consume());
+        // Se outro programa (ou a barra de tarefas) passar na frente, o telão
+        // volta a ficar no topo sem roubar o foco de quem está operando.
+        this.stage.focusedProperty().addListener((obs, was, focused) -> {
+            if (!focused && stage.isShowing()) {
+                raiseAboveTaskbar();
+            }
+        });
     }
 
     public ImageView imageView() {
@@ -52,10 +69,14 @@ public final class ShowWindow {
     }
 
     /**
-     * Abre (ou reposiciona) a tela do show no monitor configurado, em fullscreen.
-     * O índice é ajustado ao número de monitores disponíveis.
+     * Abre (ou reposiciona) a tela do show no monitor configurado, em tela
+     * cheia sobre a barra de tarefas. O índice é ajustado ao número de
+     * monitores disponíveis.
+     *
+     * @param alwaysOnTop           manter o telão acima de outras janelas e da barra de tarefas
+     * @param sameScreenAsOperator  operador e show estão no mesmo monitor
      */
-    public void showOn(int screenIndex, boolean alwaysOnTop, boolean hideCursor) {
+    public void showOn(int screenIndex, boolean alwaysOnTop, boolean hideCursor, boolean sameScreenAsOperator) {
         List<Screen> screens = Screen.getScreens();
         if (screens.isEmpty()) {
             return;
@@ -65,16 +86,14 @@ public final class ShowWindow {
         Rectangle2D bounds = screen.getBounds();
 
         this.cursorHidden = hideCursor;
+        this.sameScreenAsOperator = sameScreenAsOperator;
         scene.setCursor(hideCursor ? Cursor.NONE : Cursor.DEFAULT);
         this.alwaysOnTopRequested = alwaysOnTop;
-        applyAlwaysOnTop();
         stage.setFullScreenExitKeyCombination(KeyCombination.NO_MATCH);
 
-        // Posiciona a janela no monitor escolhido antes de entrar em fullscreen.
-        stage.setX(bounds.getMinX());
-        stage.setY(bounds.getMinY());
-        stage.setWidth(bounds.getWidth());
-        stage.setHeight(bounds.getHeight());
+        // Posiciona a janela no monitor escolhido (retângulo inteiro, incluindo
+        // a faixa da barra de tarefas) antes de entrar em fullscreen.
+        coverScreen(bounds);
 
         if (!stage.isShowing()) {
             stage.show();
@@ -82,7 +101,37 @@ public final class ShowWindow {
         if (!stage.isFullScreen()) {
             stage.setFullScreen(true);
         }
+        applyAlwaysOnTop();
         stage.toFront();
+
+        // O Windows leva alguns instantes para criar/assentar a janela em tela
+        // cheia; sem reforçar, ela pode ficar com a altura da área útil (barra
+        // de tarefas visível) ou atrás dela.
+        reinforce(bounds, 120);
+        reinforce(bounds, 450);
+        reinforce(bounds, 1000);
+    }
+
+    private void coverScreen(Rectangle2D bounds) {
+        stage.setX(bounds.getMinX());
+        stage.setY(bounds.getMinY());
+        stage.setWidth(bounds.getWidth());
+        stage.setHeight(bounds.getHeight());
+    }
+
+    private void reinforce(Rectangle2D bounds, int delayMs) {
+        PauseTransition pause = new PauseTransition(Duration.millis(delayMs));
+        pause.setOnFinished(event -> {
+            if (!stage.isShowing()) {
+                return;
+            }
+            if (!stage.isFullScreen()) {
+                coverScreen(bounds);
+                stage.setFullScreen(true);
+            }
+            applyAlwaysOnTop();
+        });
+        pause.play();
     }
 
     public void hide() {
@@ -97,13 +146,30 @@ public final class ShowWindow {
         applyAlwaysOnTop();
     }
 
-    /**
-     * Em um único monitor o show nunca fica "sempre no topo": assim o operador
-     * continua acessível para pausar, avançar ou fechar a exibição.
-     */
+    public void setSameScreenAsOperator(boolean sameScreen) {
+        this.sameScreenAsOperator = sameScreen;
+        applyAlwaysOnTop();
+    }
+
     private void applyAlwaysOnTop() {
-        boolean multipleScreens = Screen.getScreens().size() > 1;
-        stage.setAlwaysOnTop(alwaysOnTopRequested && multipleScreens);
+        stage.setAlwaysOnTop(shouldStayOnTop());
+    }
+
+    private boolean shouldStayOnTop() {
+        // Em monitores separados o telão fica sempre acima de tudo (inclusive
+        // da barra de tarefas). No mesmo monitor, não: o operador precisa
+        // conseguir trazer a janela do programa de volta.
+        return alwaysOnTopRequested && !sameScreenAsOperator;
+    }
+
+    /** Reafirma o telão acima da barra de tarefas sem ativar a janela. */
+    private void raiseAboveTaskbar() {
+        if (!shouldStayOnTop()) {
+            return;
+        }
+        // Alternar o estado força o Windows a reordenar a janela no topo.
+        stage.setAlwaysOnTop(false);
+        stage.setAlwaysOnTop(true);
     }
 
     public void setHideCursor(boolean hideCursor) {

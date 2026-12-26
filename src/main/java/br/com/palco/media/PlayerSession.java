@@ -70,6 +70,8 @@ public final class PlayerSession {
     private final Listener listener;
     private volatile long seekTarget = -1;
     private volatile long seekRequestedAt;
+    /** Ponto (ms) em que a mídia atual deve começar; -1 quando começa do início. */
+    private volatile long startTarget = -1;
     /** Player sem áudio (espelho do show): não cria saída de som nenhuma. */
     private final boolean silent;
     private volatile int desiredVolume = 80;
@@ -100,6 +102,7 @@ public final class PlayerSession {
             @Override
             public void playing(MediaPlayer mediaPlayer) {
                 applyAudio();
+                applyStartTarget();
                 if (SEEK_DEBUG && seekRequestedAt > 0 && (System.nanoTime() - seekRequestedAt) / 1_000_000 < 10000) {
                     System.out.println("[seek] " + name + " tocando de novo " + (System.nanoTime() - seekRequestedAt) / 1_000_000 + " ms após o pedido");
                 }
@@ -180,10 +183,28 @@ public final class PlayerSession {
      *                         do YouTube) ao buscar o vídeo.
      */
     public boolean play(ResolvedStream stream, int volume, boolean browserUserAgent) {
+        return play(stream, volume, browserUserAgent, 0L);
+    }
+
+    /**
+     * Toca o stream começando em {@code startMillis} (0 = do início).
+     *
+     * <p>O ponto inicial vai como opção {@code :start-time} da mídia — o VLC já
+     * abre a conexão no ponto pedido, sem decodificar o trecho anterior. Quando
+     * vídeo e áudio vêm em conexões separadas (DASH), o áudio é um "slave" da
+     * mesma mídia e herda a opção; se por algum motivo ele não herdar, a
+     * reprodução é reposicionada no evento "playing" (ver
+     * {@link #applyStartTarget()}), o que mantém os dois no mesmo ponto.</p>
+     */
+    public boolean play(ResolvedStream stream, int volume, boolean browserUserAgent, long startMillis) {
         if (released) {
             return false;
         }
         this.desiredVolume = clamp(volume);
+        this.startTarget = startMillis > 0 ? startMillis : -1;
+        List<String> startOptions = startMillis > 0
+                ? List.of(String.format(java.util.Locale.ROOT, ":start-time=%.3f", startMillis / 1000.0))
+                : List.of();
         boolean browser = browserUserAgent && !stream.local();
         List<String> browserOptions = browser
                 ? List.of(":http-user-agent=" + BROWSER_USER_AGENT, ":http-referrer=" + YOUTUBE_REFERRER)
@@ -191,6 +212,7 @@ public final class PlayerSession {
         boolean ok;
         if (stream.local()) {
             List<String> options = baseOptions(":file-caching=200");
+            options.addAll(startOptions);
             ok = player.media().play(stream.localFile().toAbsolutePath().toString(), options.toArray(String[]::new));
         } else if (stream.audioUrl() != null && !stream.audioUrl().isBlank()) {
             // Vídeo e áudio em conexões separadas (DASH). O áudio entra como
@@ -198,6 +220,7 @@ public final class PlayerSession {
             // pelo VLC 3 — a opção textual :input-slave não funciona em todas
             // as plataformas.
             List<String> options = baseOptions(concat(":network-caching=450", ":http-reconnect", browserOptions).toArray(String[]::new));
+            options.addAll(startOptions);
             ok = player.media().prepare(stream.mediaUrl(), options.toArray(String[]::new));
             if (ok) {
                 if (!silent) {
@@ -208,10 +231,34 @@ public final class PlayerSession {
         } else {
             // Arquivo progressivo único: buffer curto para começar quase imediatamente.
             List<String> options = baseOptions(concat(":network-caching=300", ":http-reconnect", browserOptions).toArray(String[]::new));
+            options.addAll(startOptions);
             ok = player.media().play(stream.mediaUrl(), options.toArray(String[]::new));
         }
         applyAudio();
         return ok;
+    }
+
+    /**
+     * Garante que a mídia começou no ponto pedido: se, no evento "playing", o
+     * VLC ainda estiver longe do alvo (por exemplo, o áudio "slave" não herdou
+     * o {@code :start-time}), reposiciona a mídia — o que move vídeo e áudio
+     * juntos.
+     */
+    private void applyStartTarget() {
+        long target = startTarget;
+        if (target < 0 || released) {
+            return;
+        }
+        startTarget = -1;
+        post(() -> {
+            try {
+                long now = player.status().time();
+                if (Math.abs(now - target) > 2000) {
+                    player.controls().setTime(target);
+                }
+            } catch (RuntimeException ignored) {
+            }
+        });
     }
 
     private static List<String> concat(String first, String second, List<String> rest) {
@@ -333,20 +380,24 @@ public final class PlayerSession {
     }
 
     public void seek(long millis) {
-        if (!released) {
-            long length = player.status().length();
-            long target = Math.max(0, millis);
-            if (length > 0) {
-                target = Math.min(target, length);
-            }
-            if (SEEK_DEBUG) {
-                seekTarget = target;
-                seekRequestedAt = System.nanoTime();
-                System.out.println("[seek] " + name + " pedido " + target + " ms (estava em " + time() + " ms)");
-            }
-            final long position = target;
-            post(() -> player.controls().setTime(position));
+        if (released) {
+            return;
         }
+        final long requested = Math.max(0, millis);
+        if (SEEK_DEBUG) {
+            seekTarget = requested;
+            seekRequestedAt = System.nanoTime();
+            System.out.println("[seek] " + name + " pedido " + requested + " ms");
+        }
+        // O comprimento da mídia e o posicionamento são tratados na fila de
+        // controle do player: consultar o VLC pela thread da interface pode
+        // esperar a thread de entrada (ocupada conectando/carregando) e travar
+        // a janela do operador.
+        post(() -> {
+            long length = player.status().length();
+            long target = length > 0 ? Math.min(requested, length) : requested;
+            player.controls().setTime(target);
+        });
     }
 
     /**

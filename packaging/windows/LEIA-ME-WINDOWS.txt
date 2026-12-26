@@ -22,16 +22,20 @@ TELA DO OPERADOR
   So entram videos (canais e playlists sao filtrados).
 - Previa em modal flutuante: play/pause, parar, volume, barra de
   progresso arrastavel (somente ate onde o video ja foi carregado) e
-  "Tocar no Show". Fechar (X, Esc ou clique fora) para a previa; a tela
-  do show nao e afetada.
+  "Tocar no Show", que manda o video ao talao CONTINUANDO do mesmo ponto
+  em que a previa esta (o show fica sincronizado com a previa do
+  operador, em vez de voltar ao inicio). Fechar (X, Esc ou clique fora)
+  para a previa; a tela do show nao e afetada.
 - Fila: adicionar por link do YouTube (miniatura e dados vem sozinhos) ou
   por arquivo do computador, sempre com titulo personalizado opcional;
   reordenar, remover, limpar, editar o titulo, previa, tocar no show,
   copiar link e BAIXAR (barra e porcentagem; o download e feito so aqui).
   A fila e salva em queue.json e volta ao reabrir o aplicativo.
 - Ao vivo: espelho do que esta no talao (mesmo video, sem som duplicado)
-  e todos os controles: pausar/continuar, anterior, proximo, barra,
-  volume e "Encerrar show"; abaixo, "A seguir na fila".
+  que entra ja no ponto em que o show esta e acompanha o show (pausa
+  junto e se realinha sozinho se a diferenca passar de 0,7 s), com todos
+  os controles: pausar/continuar, anterior, proximo, barra, volume e
+  "Encerrar show"; abaixo, "A seguir na fila".
 - Administracao: monitores das duas telas, abrir o operador maximizado,
   show sempre no topo, avancar automaticamente (desligado por padrao),
   fechar ao terminar a fila, ocultar cursor, qualidade maxima, volume do
@@ -42,7 +46,10 @@ TELA DO OPERADOR
   eudesjustino@gmail.com e a versao do aplicativo.
 
 TELA DO SHOW
-- Janela separada em tela cheia, sem botoes, barras ou cursor. Abre so
+- Janela separada em tela cheia de verdade: cobre o monitor inteiro,
+  inclusive a barra de tarefas do Windows (janela sem borda, nao
+  redimensionavel, que reassume a tela cheia e o topo logo depois de
+  abrir e ao receber o foco). Sem botoes, barras ou cursor. Abre so
   quando um video e tocado e so e controlada pela tela do operador.
 
 REPRODUCAO
@@ -59,6 +66,15 @@ REPRODUCAO
 - Os comandos do VLC (pausar, retomar, arrastar a barra, volume) rodam
   fora da thread da interface, e o player novo so e criado depois que o
   anterior termina de ser liberado: a tela nao trava.
+- Gestao do play: vale sempre o ultimo pedido. Quando o operador pede
+  outro video, o pedido anterior e descartado na hora - a resolucao do
+  yt-dlp em andamento e encerrada (o processo e morto em vez de ficar
+  trabalhando a toa) e o player antigo e solto antes do novo comecar.
+  Clicar de novo no mesmo video que ja esta tocando (ou carregando) nao
+  reinicia nada; na previa, o clique apenas retoma se estiver pausada.
+- Se o VLC avisar "fim" muito antes do fim real do video (o stream
+  caiu no meio), o Palco nao encerra o show: tenta outro formato e, se
+  precisar, baixa o video e retoma do ponto em que o show comecou.
 - Abertura rapida: o primeiro item da fila e cada linha (ao passar o
   mouse) ja sao resolvidos, o proximo video e preparado enquanto o atual
   toca, e a tela do show abre no instante do clique.
@@ -133,9 +149,10 @@ Primeiros passos
   na Fila, que o download e feito), e "Tocar sequencia" (toca a fila na
   tela do show).
 - Ao vivo: mostra o que esta sendo reproduzido na tela do show (o mesmo
-  video, com titulo e posicao na fila) e os controles: pausar/continuar,
-  anterior, proximo, barra de progresso (arraste ate onde ja carregou),
-  volume e "Encerrar show". Abaixo aparece "A seguir na fila".
+  video, no mesmo ponto do show, com titulo e posicao na fila) e os
+  controles: pausar/continuar, anterior, proximo, barra de progresso
+  (arraste ate onde ja carregou), volume e "Encerrar show". Abaixo
+  aparece "A seguir na fila".
 - Administracao: escolha em qual monitor cada tela abre, se a tela do
   show fica sempre no topo, avanco automatico, fechar ao terminar a fila,
   qualidade maxima, volume, resultados por pagina da busca, plugin do
@@ -153,8 +170,8 @@ modal sobre a tela do operador, com:
   - barra de progresso: o trecho colorido e o que ja tocou, o trecho
     claro e o que ja foi carregado; arraste o circulo ate o ponto que
     quiser (somente dentro do trecho carregado);
-  - volume da previa e botao "Tocar no Show" (envia o video ao telao e
-    fecha a previa).
+  - volume da previa e botao "Tocar no Show" (envia o video ao telao
+    continuando do ponto em que a previa esta e fecha a previa).
 Fechar o modal (X, tecla Esc ou clique fora) para a previa. A tela do
 show nao e afetada.
 
@@ -255,6 +272,22 @@ Problemas comuns
   computador.
 - Videos online nao iniciam, mas o audio do sistema esta mudo ou o
   volume da tela do show esta em 0: ajuste o volume na tela Ao vivo.
+- Sem som (na previa e no show) ou download falhando com "unable to
+  download video data: HTTP Error 403: Forbidden": nos testes feitos
+  com o pacote, isso nao era defeito do aplicativo e sim permissao do
+  Windows bloqueando o Palco Studio (Seguranca do Windows / antivirus /
+  acesso negado a pasta do pacote ou a pasta de dados). Libere o
+  aplicativo nas permissoes controladas pelo acesso a pastas do
+  Windows (Seguranca do Windows > Protecao contra ransomware > Gerenciar
+  acesso a pastas) e nas exclusoes do antivirus; o audio e o download
+  voltam a funcionar sem mudar nada no aplicativo.
+- A tela do show cobriu so parte do monitor ou ficou atras da barra de
+  tarefas: confirme que o Windows nao esta com "barras de tarefas em
+  todas as telas" sobrepondo a janela e, em Administracao, deixe "Show
+  sempre no topo" marcado. Com "Tela do show" no mesmo monitor da tela
+  do operador, o Palco nao forca o show por cima do operador (para o
+  operador continuar no comando); em monitores diferentes o show fica
+  sempre no topo.
 - A tela do show abriu no monitor errado: em Administracao escolha o
   monitor correto para "Tela do show", clique em "Atualizar monitores"
   e salve. Com apenas um monitor, a tela do show abre em tela cheia

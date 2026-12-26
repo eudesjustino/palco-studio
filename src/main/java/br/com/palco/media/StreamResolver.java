@@ -2,6 +2,8 @@ package br.com.palco.media;
 
 import br.com.palco.domain.Video;
 
+import java.util.function.BooleanSupplier;
+
 public interface StreamResolver {
     ResolvedStream resolve(Video video) throws StreamResolutionException;
 
@@ -12,6 +14,21 @@ public interface StreamResolver {
      */
     default ResolvedStream resolveCompatible(Video video) throws StreamResolutionException {
         return resolve(video);
+    }
+
+    /**
+     * Igual a {@link #resolve(Video)}, mas pode ser descartada: quando
+     * {@code cancelled} devolver {@code true} (outro vídeo foi pedido), o
+     * trabalho em andamento é interrompido e {@code ProcessRunner.CancelledException}
+     * é lançada. Implementações que não cancelam simplesmente resolvem.
+     */
+    default ResolvedStream resolve(Video video, BooleanSupplier cancelled) throws StreamResolutionException {
+        return resolve(video);
+    }
+
+    /** Igual a {@link #resolveCompatible(Video)}, cancelável. */
+    default ResolvedStream resolveCompatible(Video video, BooleanSupplier cancelled) throws StreamResolutionException {
+        return resolveCompatible(video);
     }
 
     /** Pré-carrega a resolução em segundo plano; implementações podem ignorar. */

@@ -63,6 +63,15 @@ public final class PlaybackService {
     private static final long STARTED_MS = 500;
     /** Espera máxima pelas liberações de players em andamento antes de criar outro. */
     private static final long RELEASE_WAIT_MS = 1_500;
+    /** Diferença tolerada entre o espelho ("Ao vivo") e o telão antes de reposicionar. */
+    private static final long MIRROR_SYNC_TOLERANCE_MS = 700;
+    /** Intervalo mínimo entre dois reposicionamentos do espelho. */
+    private static final long MIRROR_SYNC_COOLDOWN_MS = 2_500;
+    /**
+     * Distância mínima do fim real da mídia para um "fim" do VLC ser aceito
+     * como o término do vídeo. Antes disso é tratado como queda do stream.
+     */
+    private static final long EARLY_END_MARGIN_MS = 15_000;
 
     private final StreamResolver resolver;
     private final PlaylistService playlist;
@@ -114,6 +123,14 @@ public final class PlaybackService {
     private int showFailureAttempt = -1;
     private boolean showStreamLocal;
     private boolean showStreamFile;
+    /**
+     * Ponto (ms) em que o vídeo atual do show deve começar. Normalmente 0; quando
+     * o operador manda para o telão um vídeo que está vendo na prévia, o show
+     * continua exatamente do ponto em que a prévia está.
+     */
+    private long showStartMillis;
+    /** Último reposicionamento do espelho (evita reposicionar sem parar). */
+    private long mirrorLastSeekAt;
     /** Stream do show em andamento (para (re)iniciar o espelho quando a tela "Ao vivo" abre). */
     private ResolvedStream showStream;
     private boolean showBrowserUa;
@@ -506,6 +523,18 @@ public final class PlaybackService {
         if (!ensureVlc()) {
             return;
         }
+        // Mesmo vídeo já preparando ou tocando: não recria o player nem repete a
+        // resolução (o clique repetido não pode reiniciar o que já está no ponto).
+        Video current = previewVideo.get();
+        if (current != null && current.id != null && current.id.equals(video.id)) {
+            if (previewLoading.get() || previewPlaying.get()) {
+                return;
+            }
+            if (previewSession != null) {
+                previewSession.togglePause();
+                return;
+            }
+        }
         long gen = previewGen.incrementAndGet();
         stopPreviewWatch();
         previewRequestedAt = System.nanoTime();
@@ -541,13 +570,17 @@ public final class PlaybackService {
     private void resolveAndPlayPreview(Video video, long gen, int attempt) {
         boolean browserUa = true;
         boolean compatible = attempt >= 1;
+        // Se outro vídeo for pedido antes deste terminar, o yt-dlp é encerrado e
+        // este pedido é descartado (vale sempre o pedido mais novo).
+        java.util.function.BooleanSupplier cancelled = () -> gen != previewGen.get();
         executor.submit(() -> {
             ResolvedStream stream;
             try {
-                stream = compatible ? resolver.resolveCompatible(video) : resolver.resolve(video);
+                stream = compatible ? resolver.resolveCompatible(video, cancelled) : resolver.resolve(video, cancelled);
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     if (gen != previewGen.get()) {
+                        Diag.log("play", "Prévia " + video.id + ": pedido anterior descartado (outro vídeo foi pedido)");
                         return;
                     }
                     Diag.log("play", "Prévia " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + messageOf(e));
@@ -826,6 +859,15 @@ public final class PlaybackService {
     // ------------------------------------------------------------- tela do show
 
     public void playOnShow(Video video) {
+        playOnShow(video, 0L);
+    }
+
+    /**
+     * Coloca o vídeo no ar começando em {@code startMillis} — usado pelo botão
+     * "Tocar no Show" da prévia: o telão continua do mesmo ponto que o operador
+     * está vendo, em vez de voltar ao início.
+     */
+    public void playOnShow(Video video, long startMillis) {
         if (video == null) {
             return;
         }
@@ -833,7 +875,7 @@ public final class PlaybackService {
             return;
         }
         int index = playlist.playNow(video);
-        startShowAt(index);
+        startShowAt(index, startMillis);
     }
 
     public void playQueue() {
@@ -848,6 +890,10 @@ public final class PlaybackService {
     }
 
     public void startShowAt(int index) {
+        startShowAt(index, 0L);
+    }
+
+    public void startShowAt(int index, long startMillis) {
         if (!ensureVlc()) {
             return;
         }
@@ -856,6 +902,12 @@ public final class PlaybackService {
             return;
         }
         Video video = playlist.items().get(index);
+        long wanted = Math.max(0, startMillis);
+        if (showActive.get() && showLoading.get() && showVideo.get() != null
+                && video.id != null && video.id.equals(showVideo.get().id)
+                && Math.abs(showStartMillis - wanted) < 500) {
+            return; // já está preparando este mesmo vídeo neste mesmo ponto
+        }
         playlist.setCurrentIndex(index);
         long gen = showGen.incrementAndGet();
         stopShowWatch();
@@ -869,7 +921,8 @@ public final class PlaybackService {
         showActive.set(true);
         showLoading.set(true);
         showPlaying.set(false);
-        showTime.set(0);
+        showStartMillis = Math.max(0, startMillis);
+        showTime.set(showStartMillis);
         showLength.set(0);
         showBuffered.set(0);
         showTotalBytes = 0;
@@ -881,7 +934,7 @@ public final class PlaybackService {
         try {
             AppSettings s = settings.get();
             boolean sameMonitor = s.operatorScreen == s.showScreen;
-            showWindow.showOn(s.showScreen, s.showAlwaysOnTop && !sameMonitor, s.showHideCursor);
+            showWindow.showOn(s.showScreen, s.showAlwaysOnTop, s.showHideCursor, sameMonitor);
         } catch (RuntimeException ignored) {
             // a abertura é repetida em beginShowPlayback; erros reais aparecem lá
         }
@@ -908,13 +961,15 @@ public final class PlaybackService {
     private void resolveShow(Video video, long gen, int attempt) {
         boolean browserUa = true;
         boolean compatible = attempt >= 1;
+        java.util.function.BooleanSupplier cancelled = () -> gen != showGen.get() || !showActive.get();
         executor.submit(() -> {
             ResolvedStream stream;
             try {
-                stream = compatible ? resolver.resolveCompatible(video) : resolver.resolve(video);
+                stream = compatible ? resolver.resolveCompatible(video, cancelled) : resolver.resolve(video, cancelled);
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     if (gen != showGen.get()) {
+                        Diag.log("play", "Show " + video.id + ": pedido anterior descartado (outro vídeo foi pedido)");
                         return;
                     }
                     Diag.log("play", "Show " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + messageOf(e));
@@ -950,15 +1005,16 @@ public final class PlaybackService {
         showBuffered.set(0);
         try {
             boolean sameMonitor = s.operatorScreen == s.showScreen;
-            showWindow.showOn(s.showScreen, s.showAlwaysOnTop && !sameMonitor, s.showHideCursor);
+            showWindow.showOn(s.showScreen, s.showAlwaysOnTop, s.showHideCursor, sameMonitor);
             if (showSession == null) {
                 showSession = newShowSession();
             }
             int volume = (int) Math.round(showVolume.get());
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": tentativa " + showAttempt
-                    + " (" + profileLabel(stream, browserUa) + ")");
+                    + " (" + profileLabel(stream, browserUa) + ")"
+                    + (showStartMillis > 0 ? ", a partir de " + showStartMillis + " ms" : ""));
             PlayerSession session = showSession;
-            boolean ok = session.play(stream, volume, browserUa);
+            boolean ok = session.play(stream, volume, browserUa, showStartMillis);
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": VLC "
                     + (ok ? "aceitou o stream" : "recusou o stream"));
             if (!ok) {
@@ -1026,11 +1082,12 @@ public final class PlaybackService {
         if (nextAttempt < MAX_ONLINE_ATTEMPTS && canRetryOnline(video)) {
             showAttempt = nextAttempt;
             showFailureAttempt = -1;
+            showFinishedHandled = false;
             resolver.invalidate(video.id);
             long gen = showGen.incrementAndGet();
             showLoading.set(true);
             showPlaying.set(false);
-            showTime.set(0);
+            showTime.set(showStartMillis);
             showLength.set(0);
             showBuffered.set(0);
             showTotalBytes = 0;
@@ -1073,7 +1130,7 @@ public final class PlaybackService {
                 if (at < 0) {
                     failShow("O vídeo saiu da fila durante o download.");
                 } else {
-                    startShowAt(at);
+                    startShowAt(at, showStartMillis);
                 }
             } else if (stage == DownloadProgress.Stage.ERROR) {
                 Diag.log("play", "Show " + video.id + ": download falhou — " + progress.message());
@@ -1114,6 +1171,22 @@ public final class PlaybackService {
             return;
         }
         showFinishedHandled = true;
+        Video ended = showVideo.get();
+        long at = showTime.get();
+        long length = showLength.get();
+        Diag.log("play", "Show " + (ended == null ? "?" : ended.id) + ": fim da mídia em " + at
+                + " ms (duração " + length + " ms)");
+        // O VLC às vezes desiste de um stream que caiu (servidor recusou um
+        // trecho, a rede oscilou) e avisa "fim" muito antes do fim real do
+        // vídeo. Isso não é o fim do vídeo: tenta outro formato em vez de
+        // encerrar o show no meio.
+        if (ended != null && !showStreamLocal && length > 0 && at > 0 && at < length - EARLY_END_MARGIN_MS
+                && canRetryOnline(ended)) {
+            Diag.log("play", "Show " + ended.id + ": fim prematuro (" + at + " ms de " + length + " ms) — retomando");
+            showFinishedHandled = false;
+            handleShowFailure("O stream caiu antes do fim do vídeo.");
+            return;
+        }
         AppSettings s = settings.get();
         int index = playlist.currentIndex();
         if (s.autoAdvance && index >= 0 && index + 1 < playlist.items().size()) {
@@ -1191,7 +1264,7 @@ public final class PlaybackService {
             startShowAt(Math.max(0, playlist.currentIndex()));
             return;
         }
-        if (showSession != null && showSession.time() > 5000) {
+        if (showTime.get() > 5000) {
             showSeek(0);
             return;
         }
@@ -1204,6 +1277,8 @@ public final class PlaybackService {
     }
 
     public void showStop() {
+        Video stopped = showVideo.get();
+        Diag.log("play", "Show encerrado" + (stopped == null ? "" : " (" + stopped.id + ")"));
         showGen.incrementAndGet();
         stopShowWatch();
         showAttempt = 0;
@@ -1266,6 +1341,7 @@ public final class PlaybackService {
         AppSettings s = settings.get();
         if (showWindow != null) {
             showWindow.setAlwaysOnTop(s.showAlwaysOnTop);
+            showWindow.setSameScreenAsOperator(s.operatorScreen == s.showScreen);
             showWindow.setHideCursor(s.showHideCursor);
         }
         if (!showActive.get()) {
@@ -1313,8 +1389,12 @@ public final class PlaybackService {
                 mirrorSession = newMirrorSession();
             }
             mirrorSession.setMute(true);
-            mirrorSession.play(stream, 0, browserUa);
-            Diag.log("play", "Espelho (tela Ao vivo): " + profileLabel(stream, browserUa));
+            // O espelho entra já no ponto em que o telão está (não no 0:00),
+            // para o operador ver exatamente o mesmo quadro da tela do show.
+            long at = Math.max(0, showTime.get());
+            mirrorLastSeekAt = System.currentTimeMillis();
+            mirrorSession.play(stream, 0, browserUa, at);
+            Diag.log("play", "Espelho (tela Ao vivo): " + profileLabel(stream, browserUa) + " a partir de " + at + " ms");
         } catch (RuntimeException ignored) {
             // o espelho é apenas uma conveniência visual; o show segue normalmente
         }
@@ -1326,15 +1406,31 @@ public final class PlaybackService {
         }
     }
 
-    /** Mantém o espelho alinhado ao telão quando a diferença passa de 1,5 s. */
+    /**
+     * Mantém o espelho ("Ao vivo") alinhado ao telão: acompanha a pausa e, se a
+     * diferença passar de {@link #MIRROR_SYNC_TOLERANCE_MS}, reposiciona o
+     * espelho no ponto exato do show.
+     */
     private void syncMirror(long mirrorTime) {
-        if (!showActive.get() || showLoading.get() || !showPlaying.get() || mirrorSession == null) {
+        if (!showActive.get() || showLoading.get() || mirrorSession == null) {
+            return;
+        }
+        if (!showPlaying.get()) {
+            if (mirrorSession.isPlaying()) {
+                mirrorSession.pause();
+            }
             return;
         }
         long target = showTime.get();
-        if (target > 1000 && Math.abs(mirrorTime - target) > 1500) {
-            mirrorSession.seek(target);
+        if (target <= 0 || Math.abs(mirrorTime - target) <= MIRROR_SYNC_TOLERANCE_MS) {
+            return;
         }
+        long now = System.currentTimeMillis();
+        if (now - mirrorLastSeekAt < MIRROR_SYNC_COOLDOWN_MS) {
+            return;
+        }
+        mirrorLastSeekAt = now;
+        mirrorSession.seek(target);
     }
 
     private boolean ensureVlc() {

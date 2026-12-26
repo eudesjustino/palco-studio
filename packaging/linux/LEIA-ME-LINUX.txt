@@ -9,20 +9,24 @@ Dados:     ~/.palco-studio (settings.json, queue.json, downloads/, downloads.jso
 
 Uso: igual ao LEIA-ME-WINDOWS.txt do pacote Windows (Buscar, Fila, Ao vivo,
 Administracao). A tela do show abre em fullscreen; em ambiente com um so monitor
-ela cobre a tela do operador (controle remoto pelo proprio operador).
+ela cobre a tela do operador (controle remoto pelo proprio operador). O show
+ocupa o monitor inteiro (inclusive paineis/barra de tarefas) e, com "Show sempre
+no topo", fica por cima das demais janelas.
 
 Esta e a versao 1.0.0 - primeira e atual versao, com tudo o que o aplicativo
 faz hoje:
 - Busca estilo YouTube (InnerTube) com miniaturas e rolagem infinita; proxima
   pagina ja carregada; so videos (canais e playlists filtrados).
 - Previa em modal flutuante (play/pause, parar, volume, barra arrastavel so ate
-  o trecho carregado, "Tocar no Show"); fechar com X, Esc ou clique fora.
+  o trecho carregado, "Tocar no Show" que continua do ponto da previa); fechar
+  com X, Esc ou clique fora.
 - Fila: adicionar por link do YouTube ou arquivo do computador, titulo
   personalizado, reordenar, remover/limpar (apaga o arquivo baixado), editar
   titulo, previa, tocar no show, copiar link, BAIXAR com barra e porcentagem
   (download so pela Fila); fila salva em queue.json.
-- Ao vivo: espelho do talao (sem som duplicado) com pausar/continuar, anterior,
-  proximo, barra, volume, "Encerrar show" e "A seguir na fila".
+- Ao vivo: espelho do talao (sem som duplicado) que entra no ponto do show e o
+  acompanha (pausa junto, realinha se passar de 0,7 s), com pausar/continuar,
+  anterior, proximo, barra, volume, "Encerrar show" e "A seguir na fila".
 - Administracao: monitores, comportamento do show, qualidade, volume, resultados
   por pagina, plugin do navegador, yt-dlp (versao/atualizar), cookies do
   navegador, pasta de downloads (com subpasta do dia).
@@ -32,7 +36,10 @@ faz hoje:
   local; escada de tentativas (perfil padrao com User-Agent de navegador, MP4
   H.264 compativel, download e toca do arquivo local) na previa e no show; vigia
   de inicio de 6 s; comandos do VLC fora da thread da interface (a tela nao
-  trava); player novo so depois de liberar o anterior; pre-resolucao do 1o item
+  trava); vale sempre o ultimo pedido (pedido antigo cancela o yt-dlp e solta o
+  player anterior; repetir o mesmo video nao reinicia); fim prematuro do stream
+  e tratado como falha e retomado; player novo so depois de liberar o anterior;
+  pre-resolucao do 1o item
   da fila e ao passar o mouse; log em logs/palco.log com tempos e vigia de
   interface ("[ui] Interface travada ha N ms").
 - Download com yt-dlp + ffmpeg ate 1080p, com porcentagem e cancelar; cookies do

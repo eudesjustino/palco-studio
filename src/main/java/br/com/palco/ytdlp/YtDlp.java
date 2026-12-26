@@ -142,10 +142,22 @@ public final class YtDlp {
     }
 
     public ProcessResult run(List<String> args, Duration timeout) {
+        return run(args, timeout, () -> false);
+    }
+
+    /**
+     * Executa o yt-dlp com possibilidade de cancelar: quando {@code cancelled}
+     * devolver {@code true} (o operador pediu outro vídeo), o processo é
+     * encerrado e {@link ProcessRunner.CancelledException} é lançada — quem
+     * chamou sabe que o pedido foi descartado, não que houve falha.
+     */
+    public ProcessResult run(List<String> args, Duration timeout, java.util.function.BooleanSupplier cancelled) {
         List<String> cmd = new ArrayList<>(commandPrefix());
         cmd.addAll(args);
         try {
-            return runner.run(cmd, timeout);
+            return runner.run(cmd, timeout, cancelled);
+        } catch (ProcessRunner.CancelledException e) {
+            throw e;
         } catch (IOException e) {
             throw new YtDlpUnavailableException("Não foi possível executar o yt-dlp: " + e.getMessage(), e);
         } catch (InterruptedException e) {
