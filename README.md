@@ -8,6 +8,8 @@ O pacote para **Windows 64 bits** já vem com Java 21 (Temurin JRE), JavaFX, VLC
 
 ## Entrega
 
+Os pacotes também são publicados no GitHub: **[github.com/eudesjustino/palco-studio/releases](https://github.com/eudesjustino/palco-studio/releases)** (release **v1.0.0**, com os ZIPs do Windows, do Linux, do plugin e dos fontes).
+
 | Artefato | Caminho |
 |---|---|
 | Pacote Windows x64 pronto para uso (ZIP) | `dist/PalcoStudio-Windows-x64.zip` |
