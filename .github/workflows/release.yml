@@ -88,13 +88,38 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ProgressPreference = 'SilentlyContinue'
           $tmp = $env:RUNNER_TEMP
           $stage = Join-Path $tmp 'stage\PalcoStudio-Windows-x64'
           New-Item -ItemType Directory -Force "$stage\app\lib", "$stage\bin", "$stage\licencas", "$stage\plugin" | Out-Null
 
+          # curl.exe: segue redirecionamentos, falha em HTTP >= 400, tenta de novo em erro de rede.
+          function Get-File([string]$url, [string]$out) {
+            Write-Host "  baixando $url"
+            Remove-Item $out -ErrorAction SilentlyContinue
+            curl.exe -fsSL --retry 4 --retry-delay 3 --retry-all-errors --connect-timeout 30 --max-time 900 -o "$out" "$url"
+            if ($LASTEXITCODE -ne 0) { throw "falha ao baixar $url (curl $LASTEXITCODE)" }
+            $size = (Get-Item $out).Length
+            if ($size -lt 1000) { throw "download suspeito ($size bytes): $url" }
+            Write-Host ("  {0:N0} bytes" -f $size)
+          }
+
+          # Tenta cada espelho até obter um ZIP que o 7z consiga abrir.
+          function Get-Zip([string[]]$urls, [string]$out) {
+            foreach ($u in $urls) {
+              try {
+                Get-File $u $out
+                7z t $out | Out-Null
+                if ($LASTEXITCODE -eq 0) { return }
+                Write-Host "  aviso: $u não devolveu um ZIP válido"
+              } catch {
+                Write-Host "  aviso: $_"
+              }
+            }
+            throw "nenhum espelho devolveu um ZIP válido para $out"
+          }
+
           Write-Host '== JRE Temurin 21 (Windows x64)'
-          Invoke-WebRequest -Uri $env:JRE_URL -OutFile "$tmp\jre.zip"
+          Get-Zip @($env:JRE_URL) "$tmp\jre.zip"
           7z x "$tmp\jre.zip" "-o$tmp\jre" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'falha ao extrair o JRE' }
           $jre = Get-ChildItem "$tmp\jre" -Directory | Select-Object -First 1
@@ -102,7 +127,11 @@ jobs:
           Get-Content "$stage\runtime\release" | Select-String 'JAVA_RUNTIME_VERSION'
 
           Write-Host '== VLC portátil'
-          Invoke-WebRequest -Uri "https://get.videolan.org/vlc/$env:VLC_VERSION/win64/vlc-$env:VLC_VERSION-win64.zip" -OutFile "$tmp\vlc.zip"
+          Get-Zip @(
+            "https://get.videolan.org/vlc/$env:VLC_VERSION/win64/vlc-$env:VLC_VERSION-win64.zip",
+            "https://download.videolan.org/pub/videolan/vlc/$env:VLC_VERSION/win64/vlc-$env:VLC_VERSION-win64.zip",
+            "https://download.videolan.org/vlc/$env:VLC_VERSION/win64/vlc-$env:VLC_VERSION-win64.zip"
+          ) "$tmp\vlc.zip"
           7z x "$tmp\vlc.zip" "-o$tmp\vlc" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'falha ao extrair o VLC' }
           $vlc = Get-ChildItem "$tmp\vlc" -Directory | Select-Object -First 1
@@ -110,10 +139,10 @@ jobs:
           if (-not (Test-Path "$stage\vlc\libvlc.dll")) { throw 'libvlc.dll não encontrado no VLC extraído' }
 
           Write-Host '== yt-dlp'
-          Invoke-WebRequest -Uri $env:YTDLP_WINDOWS -OutFile "$stage\bin\yt-dlp.exe"
+          Get-File $env:YTDLP_WINDOWS "$stage\bin\yt-dlp.exe"
 
           Write-Host '== ffmpeg'
-          Invoke-WebRequest -Uri $env:FFMPEG_WINDOWS -OutFile "$tmp\ffmpeg.zip"
+          Get-Zip @($env:FFMPEG_WINDOWS) "$tmp\ffmpeg.zip"
           7z x "$tmp\ffmpeg.zip" "-o$tmp\ffmpeg" -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'falha ao extrair o ffmpeg' }
           $ff = Get-ChildItem "$tmp\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
