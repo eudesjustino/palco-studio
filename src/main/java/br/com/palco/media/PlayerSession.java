@@ -70,8 +70,12 @@ public final class PlayerSession {
     private final Listener listener;
     private volatile long seekTarget = -1;
     private volatile long seekRequestedAt;
-    /** Ponto (ms) em que a mídia atual deve começar; -1 quando começa do início. */
-    private volatile long startTarget = -1;
+    /**
+     * Ponto (ms) para onde a mídia deve ir assim que o vídeo realmente começar
+     * (modo "posicionar por seek": o VLC abre do 0 e só então pula para o
+     * ponto). -1 quando não há nada a fazer.
+     */
+    private volatile long deferredSeekTarget = -1;
     /** Player sem áudio (espelho do show): não cria saída de som nenhuma. */
     private final boolean silent;
     private volatile int desiredVolume = 80;
@@ -102,7 +106,6 @@ public final class PlayerSession {
             @Override
             public void playing(MediaPlayer mediaPlayer) {
                 applyAudio();
-                applyStartTarget();
                 if (SEEK_DEBUG && seekRequestedAt > 0 && (System.nanoTime() - seekRequestedAt) / 1_000_000 < 10000) {
                     System.out.println("[seek] " + name + " tocando de novo " + (System.nanoTime() - seekRequestedAt) / 1_000_000 + " ms após o pedido");
                 }
@@ -135,6 +138,7 @@ public final class PlayerSession {
             @Override
             public void timeChanged(MediaPlayer mediaPlayer, long newTime) {
                 syncAudio();
+                applyDeferredSeek(newTime);
                 if (SEEK_DEBUG && seekTarget >= 0 && Math.abs(newTime - seekTarget) <= 1500) {
                     System.out.println("[seek] " + name + " chegou em " + newTime + " ms em " + (System.nanoTime() - seekRequestedAt) / 1_000_000 + " ms");
                     seekTarget = -1;
@@ -183,7 +187,7 @@ public final class PlayerSession {
      *                         do YouTube) ao buscar o vídeo.
      */
     public boolean play(ResolvedStream stream, int volume, boolean browserUserAgent) {
-        return play(stream, volume, browserUserAgent, 0L);
+        return play(stream, volume, browserUserAgent, 0L, false);
     }
 
     /**
@@ -192,17 +196,29 @@ public final class PlayerSession {
      * <p>O ponto inicial vai como opção {@code :start-time} da mídia — o VLC já
      * abre a conexão no ponto pedido, sem decodificar o trecho anterior. Quando
      * vídeo e áudio vêm em conexões separadas (DASH), o áudio é um "slave" da
-     * mesma mídia e herda a opção; se por algum motivo ele não herdar, a
-     * reprodução é reposicionada no evento "playing" (ver
-     * {@link #applyStartTarget()}), o que mantém os dois no mesmo ponto.</p>
+     * mesma mídia e herda a opção; em raros casos o VLC encerra a mídia logo ao
+     * abrir com essa opção — nesse caso o chamador repete com
+     * {@code startBySeek = true} (ver {@link #play(ResolvedStream, int, boolean, long, boolean)}).</p>
      */
     public boolean play(ResolvedStream stream, int volume, boolean browserUserAgent, long startMillis) {
+        return play(stream, volume, browserUserAgent, startMillis, false);
+    }
+
+    /**
+     * @param startBySeek quando {@code true}, ignora {@code :start-time}: a mídia
+     *                    abre do início e é posicionada em {@code startMillis} assim
+     *                    que o vídeo realmente começa (primeiro tempo > 0). É o
+     *                    caminho alternativo para quando o VLC não lida bem com
+     *                    {@code :start-time} num stream DASH (vídeo + áudio slave).
+     */
+    public boolean play(ResolvedStream stream, int volume, boolean browserUserAgent, long startMillis,
+                        boolean startBySeek) {
         if (released) {
             return false;
         }
         this.desiredVolume = clamp(volume);
-        this.startTarget = startMillis > 0 ? startMillis : -1;
-        List<String> startOptions = startMillis > 0
+        this.deferredSeekTarget = startMillis > 0 && startBySeek ? startMillis : -1;
+        List<String> startOptions = startMillis > 0 && !startBySeek
                 ? List.of(String.format(java.util.Locale.ROOT, ":start-time=%.3f", startMillis / 1000.0))
                 : List.of();
         boolean browser = browserUserAgent && !stream.local();
@@ -239,23 +255,20 @@ public final class PlayerSession {
     }
 
     /**
-     * Garante que a mídia começou no ponto pedido: se, no evento "playing", o
-     * VLC ainda estiver longe do alvo (por exemplo, o áudio "slave" não herdou
-     * o {@code :start-time}), reposiciona a mídia — o que move vídeo e áudio
-     * juntos.
+     * Modo "posicionar por seek": no primeiro tempo informado depois que o vídeo
+     * realmente começou a tocar, pula para o ponto pedido (uma única vez). O
+     * seek vai para a fila de controle (nunca roda na thread de eventos do VLC,
+     * onde prenderia o player).
      */
-    private void applyStartTarget() {
-        long target = startTarget;
-        if (target < 0 || released) {
+    private void applyDeferredSeek(long newTime) {
+        long target = deferredSeekTarget;
+        if (target <= 0 || newTime <= 0 || released) {
             return;
         }
-        startTarget = -1;
+        deferredSeekTarget = -1;
         post(() -> {
             try {
-                long now = player.status().time();
-                if (Math.abs(now - target) > 2000) {
-                    player.controls().setTime(target);
-                }
+                player.controls().setTime(target);
             } catch (RuntimeException ignored) {
             }
         });

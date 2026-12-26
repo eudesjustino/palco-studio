@@ -3,9 +3,7 @@ package br.com.palco.media;
 import br.com.palco.core.AppSettings;
 import br.com.palco.core.Diag;
 import br.com.palco.core.SettingsStore;
-import br.com.palco.domain.DownloadProgress;
 import br.com.palco.domain.Video;
-import br.com.palco.download.DownloadService;
 import br.com.palco.download.DownloadStore;
 import br.com.palco.playlist.PlaylistService;
 import javafx.animation.KeyFrame;
@@ -45,8 +43,9 @@ public final class PlaybackService {
      * Formas de tocar online, em ordem — a primeira que o VLC aceitar é a que
      * toca: (0) perfil padrão com User-Agent de navegador (o YouTube recusa
      * muitas URLs para o User-Agent do VLC); (1) perfil compatível (MP4 H.264
-     * único) com User-Agent de navegador. Se nenhuma começar a tocar em poucos
-     * segundos, o vídeo é baixado e toca do arquivo local.
+     * único) com User-Agent de navegador. Se nenhuma começar a tocar, o erro é
+     * mostrado ao operador — o app nunca baixa o vídeo sozinho; download só pela
+     * Fila (e, quando o vídeo está baixado, o arquivo local tem prioridade).
      */
     private static final int MAX_ONLINE_ATTEMPTS = 2;
     /** Intervalo entre as verificações do vigia de início (prévia e show). */
@@ -75,7 +74,6 @@ public final class PlaybackService {
 
     private final StreamResolver resolver;
     private final PlaylistService playlist;
-    private final DownloadService downloadService;
     private final DownloadStore downloadStore;
     private final SettingsStore settingsStore;
     private final Supplier<AppSettings> settings;
@@ -91,7 +89,7 @@ public final class PlaybackService {
     private final LongProperty previewTime = new SimpleLongProperty(0);
     private final LongProperty previewLength = new SimpleLongProperty(0);
     private final LongProperty previewBuffered = new SimpleLongProperty(0);
-    /** Texto do overlay de carregamento da prévia ("Preparando vídeo...", "Baixando... 45%"). */
+    /** Texto do overlay de carregamento da prévia ("Preparando vídeo...", "Tentando outro formato de vídeo..."). */
     private final StringProperty previewStatus = new SimpleStringProperty("Preparando vídeo...");
 
     private final ObjectProperty<Video> showVideo = new SimpleObjectProperty<>();
@@ -124,6 +122,12 @@ public final class PlaybackService {
     private boolean showStreamLocal;
     private boolean showStreamFile;
     /**
+     * Quando {@code true}, a tentativa atual do show não usa {@code :start-time}:
+     * a mídia abre do início e é posicionada em {@link #showStartMillis} assim
+     * que o vídeo realmente começa (ver {@code PlayerSession.play(..., startBySeek)}).
+     */
+    private boolean showSeekStart;
+    /**
      * Ponto (ms) em que o vídeo atual do show deve começar. Normalmente 0; quando
      * o operador manda para o telão um vídeo que está vendo na prévia, o show
      * continua exatamente do ponto em que a prévia está.
@@ -155,11 +159,10 @@ public final class PlaybackService {
     private Consumer<String> onInfo = message -> System.out.println("[Palco] " + message);
 
     public PlaybackService(StreamResolver resolver, PlaylistService playlist,
-                           DownloadService downloadService, DownloadStore downloadStore,
+                           DownloadStore downloadStore,
                            SettingsStore settingsStore, Supplier<AppSettings> settings, Path appHome) {
         this.resolver = resolver;
         this.playlist = playlist;
-        this.downloadService = downloadService;
         this.downloadStore = downloadStore;
         this.settingsStore = settingsStore;
         this.settings = settings;
@@ -398,8 +401,7 @@ public final class PlaybackService {
 
                 @Override
                 public void onError() {
-                    Platform.runLater(() -> handleShowFailure("Não foi possível reproduzir este vídeo. "
-                            + "Verifique a conexão ou tente baixá-lo."));
+                    Platform.runLater(() -> handleShowFailure("O player reportou erro ao reproduzir o vídeo."));
                 }
 
                 @Override
@@ -560,9 +562,10 @@ public final class PlaybackService {
      * <ol>
      *   <li>perfil padrão com User-Agent/Referer de navegador (o YouTube responde
      *       403 ao User-Agent do VLC em muitas URLs);</li>
-     *   <li>formato compatível (MP4 H.264 progressivo) com User-Agent de navegador;</li>
-     *   <li>por fim, baixa o vídeo e toca do arquivo local.</li>
+     *   <li>formato compatível (MP4 H.264 progressivo) com User-Agent de navegador.</li>
      * </ol>
+     * O app não baixa o vídeo sozinho: esgotadas as tentativas, mostra o erro
+     * (o download é só pela Fila).
      * O player só é criado depois que o anterior terminar de ser liberado. Se a
      * resolução falhar, a prévia é limpa e o erro é mostrado (a tela nunca fica
      * com o quadro do vídeo anterior).
@@ -727,7 +730,7 @@ public final class PlaybackService {
     /**
      * O VLC não tocou o stream (play() recusou ou veio evento de erro): descarta
      * o player e o cache e tenta a próxima forma; esgotadas as tentativas,
-     * baixa o vídeo e toca do arquivo.
+     * mostra o erro. O app nunca baixa o vídeo sozinho: download só pela Fila.
      */
     private void handlePreviewFailure() {
         Video video = previewVideo.get();
@@ -761,45 +764,7 @@ public final class PlaybackService {
             resolveAndPlayPreview(video, previewGen.get(), previewAttempt + 1);
             return;
         }
-        fallbackPreviewDownload(video, previewGen.get());
-    }
-
-    /**
-     * Último recurso da prévia: baixa o vídeo (pasta de downloads configurada) e
-     * toca do arquivo local. Enquanto baixa, a prévia continua "carregando"; ao
-     * terminar, o vídeo toca sozinho (o resolver passa a preferir o arquivo).
-     */
-    private void fallbackPreviewDownload(Video video, long gen) {
-        if (downloadService == null) {
-            handlePreviewError();
-            return;
-        }
-        previewLoading.set(true);
-        previewPlaying.set(false);
-        previewStatus.set("Baixando para tocar do arquivo...");
-        Diag.log("play", "Prévia " + video.id + ": baixando o vídeo para tocar do arquivo");
-        onInfo.accept("Não foi possível tocar online. Baixando o vídeo para tocar do arquivo...");
-        downloadService.download(video, progress -> Platform.runLater(() -> {
-            if (gen != previewGen.get()) {
-                return;
-            }
-            DownloadProgress.Stage stage = progress.stage();
-            if (stage == DownloadProgress.Stage.DONE) {
-                Diag.log("play", "Prévia " + video.id + ": download concluído");
-                if (downloadStore.isDownloaded(video.id)) {
-                    playPreview(video);
-                } else {
-                    handlePreviewError();
-                }
-            } else if (stage == DownloadProgress.Stage.ERROR || stage == DownloadProgress.Stage.CANCELLED) {
-                Diag.log("play", "Prévia " + video.id + ": download " + stage + " — " + progress.message());
-                handlePreviewError();
-            } else {
-                // PREPARING/DOWNLOADING/MERGING: segue carregando, mostrando o progresso
-                int pct = (int) Math.round(Math.max(0, Math.min(100, progress.percent())));
-                previewStatus.set("Baixando para tocar do arquivo... " + pct + "%");
-            }
-        }));
+        handlePreviewError();
     }
 
     public void togglePreview() {
@@ -853,7 +818,8 @@ public final class PlaybackService {
         stopPreview();
         // O player que falhou é descartado para o próximo vídeo começar limpo.
         resetPreviewSession();
-        onError.accept("Não foi possível reproduzir a prévia. Verifique a conexão ou tente baixar o vídeo.");
+        onError.accept("Não foi possível reproduzir a prévia online. Verifique a conexão ou baixe o vídeo pela Fila "
+                + "para tocar do arquivo baixado.");
     }
 
     // ------------------------------------------------------------- tela do show
@@ -915,6 +881,7 @@ public final class PlaybackService {
         showLoggedAttempt = -1;
         showFinishedHandled = false;
         showAttempt = 0;
+        showSeekStart = false;
         showFailureAttempt = -1;
         Diag.log("play", "Show: " + video.id + " — " + video.displayTitle());
         showVideo.set(video);
@@ -974,10 +941,11 @@ public final class PlaybackService {
                     }
                     Diag.log("play", "Show " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + messageOf(e));
                     if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
-                        handleShowFailure(messageOf(e), MAX_ONLINE_ATTEMPTS - 1);
+                        handleShowFailure(messageOf(e), MAX_ONLINE_ATTEMPTS - 1, false);
                         return;
                     }
-                    handleShowFailure(messageOf(e));
+                    // falha ao resolver o link não depende do modo de início (:start-time ou seek)
+                    handleShowFailure(messageOf(e), showAttempt + 1, false);
                 });
                 return;
             }
@@ -1012,9 +980,10 @@ public final class PlaybackService {
             int volume = (int) Math.round(showVolume.get());
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": tentativa " + showAttempt
                     + " (" + profileLabel(stream, browserUa) + ")"
-                    + (showStartMillis > 0 ? ", a partir de " + showStartMillis + " ms" : ""));
+                    + (showStartMillis > 0
+                    ? ", a partir de " + showStartMillis + " ms" + (showSeekStart ? " (modo seek)" : "") : ""));
             PlayerSession session = showSession;
-            boolean ok = session.play(stream, volume, browserUa, showStartMillis);
+            boolean ok = session.play(stream, volume, browserUa, showStartMillis, showSeekStart);
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": VLC "
                     + (ok ? "aceitou o stream" : "recusou o stream"));
             if (!ok) {
@@ -1057,14 +1026,20 @@ public final class PlaybackService {
     /**
      * O show não conseguiu tocar o stream (play() recusou, erro do VLC ou falha
      * ao resolver): descarta os players e tenta a próxima forma — URLs novas com
-     * User-Agent de navegador, depois formato compatível (MP4 H.264 único) — e,
-     * esgotadas as tentativas, baixa o vídeo e toca do arquivo local.
+     * User-Agent de navegador, depois formato compatível (MP4 H.264 único). Se o
+     * show ia começar num ponto adiantado (veio da prévia) e o {@code :start-time}
+     * não funcionou, repete a mesma tentativa em modo seek. Esgotadas as
+     * tentativas, mostra o erro — o app nunca baixa o vídeo sozinho.
      */
     private void handleShowFailure(String message) {
-        handleShowFailure(message, showAttempt + 1);
+        handleShowFailure(message, showAttempt + 1, true);
     }
 
     private void handleShowFailure(String message, int nextAttempt) {
+        handleShowFailure(message, nextAttempt, true);
+    }
+
+    private void handleShowFailure(String message, int nextAttempt, boolean allowSeekRetry) {
         if (!showActive.get()) {
             return;
         }
@@ -1079,8 +1054,13 @@ public final class PlaybackService {
         showFailureAttempt = showAttempt;
         stopShowWatch();
         Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + message);
+        if (allowSeekRetry && showStartMillis > 0 && !showSeekStart && !showStreamLocal && canRetryOnline(video)) {
+            retryShowInSeekMode(video, message);
+            return;
+        }
         if (nextAttempt < MAX_ONLINE_ATTEMPTS && canRetryOnline(video)) {
             showAttempt = nextAttempt;
+            showSeekStart = false;
             showFailureAttempt = -1;
             showFinishedHandled = false;
             resolver.invalidate(video.id);
@@ -1098,53 +1078,47 @@ public final class PlaybackService {
             return;
         }
         if (canRetryOnline(video)) {
-            fallbackShowDownload(video, message);
+            failShow(onlineFailureMessage(video));
             return;
         }
         failShow(message);
     }
 
     /**
-     * Último recurso do show: baixa o vídeo e o coloca no ar do arquivo local,
-     * mantendo a tela do show aberta (com o progresso no status).
+     * Repete a MESMA tentativa (mesmo perfil de formato) em modo seek: a mídia
+     * abre do início e vai para {@link #showStartMillis} assim que o vídeo
+     * realmente começa. O VLC às vezes encerra ou não inicia um stream DASH
+     * (vídeo + áudio slave) aberto com {@code :start-time}; nesse modo o ponto
+     * inicial é atingido por seek, sem a opção.
      */
-    private void fallbackShowDownload(Video video, String message) {
-        if (downloadService == null) {
-            failShow(message);
-            return;
-        }
-        long gen = showGen.get();
+    private void retryShowInSeekMode(Video video, String reason) {
+        Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt
+                + " repetida em modo seek (sem :start-time) — " + reason);
+        showSeekStart = true;
+        showFailureAttempt = -1;
+        showFinishedHandled = false;
+        long gen = showGen.incrementAndGet();
         showLoading.set(true);
         showPlaying.set(false);
-        Diag.log("play", "Show " + video.id + ": baixando o vídeo para tocar do arquivo");
-        showStatus.set("Não foi possível tocar online. Baixando o vídeo para tocar do arquivo...");
-        onInfo.accept("Não foi possível tocar online. Baixando o vídeo para tocar do arquivo...");
-        downloadService.download(video, progress -> Platform.runLater(() -> {
-            if (gen != showGen.get() || !showActive.get()) {
-                return;
-            }
-            DownloadProgress.Stage stage = progress.stage();
-            if (stage == DownloadProgress.Stage.DONE) {
-                Diag.log("play", "Show " + video.id + ": download concluído");
-                int at = playlist.indexOf(video.id);
-                if (at < 0) {
-                    failShow("O vídeo saiu da fila durante o download.");
-                } else {
-                    startShowAt(at, showStartMillis);
-                }
-            } else if (stage == DownloadProgress.Stage.ERROR) {
-                Diag.log("play", "Show " + video.id + ": download falhou — " + progress.message());
-                failShow("Não foi possível tocar o vídeo online e o download falhou: " + progress.message());
-            } else if (stage == DownloadProgress.Stage.CANCELLED) {
-                failShow("Download cancelado — não foi possível tocar o vídeo.");
-            } else {
-                int pct = (int) Math.round(Math.max(0, Math.min(100, progress.percent())));
-                showStatus.set("Baixando para tocar do arquivo... " + pct + "%");
-            }
-        }));
+        showTime.set(showStartMillis);
+        showLength.set(0);
+        showBuffered.set(0);
+        showTotalBytes = 0;
+        showBuffer.reset();
+        showStatus.set("Iniciando do ponto da prévia...");
+        resetShowSessions();
+        resolveShow(video, gen, showAttempt);
     }
 
-    /** Vídeo online que ainda não está baixado: vale tentar outra forma ou baixar como reserva. */
+    /** Mensagem para o operador quando o vídeo não toca online (nunca baixamos sozinhos). */
+    private static String onlineFailureMessage(Video video) {
+        String title = video == null || video.displayTitle() == null || video.displayTitle().isBlank()
+                ? "o vídeo" : "“" + video.displayTitle() + "”";
+        return "Não foi possível tocar " + title + " online. Verifique a conexão ou baixe o vídeo pela Fila "
+                + "para tocar do arquivo baixado.";
+    }
+
+    /** Vídeo online que ainda não está baixado: vale tentar outra forma de transmissão. */
     private boolean canRetryOnline(Video video) {
         return video != null && !video.isLocalFile()
                 && (downloadStore == null || !downloadStore.isDownloaded(video.id));
@@ -1180,7 +1154,7 @@ public final class PlaybackService {
         // trecho, a rede oscilou) e avisa "fim" muito antes do fim real do
         // vídeo. Isso não é o fim do vídeo: tenta outro formato em vez de
         // encerrar o show no meio.
-        if (ended != null && !showStreamLocal && length > 0 && at > 0 && at < length - EARLY_END_MARGIN_MS
+        if (ended != null && !showStreamLocal && length > 0 && at >= 0 && at < length - EARLY_END_MARGIN_MS
                 && canRetryOnline(ended)) {
             Diag.log("play", "Show " + ended.id + ": fim prematuro (" + at + " ms de " + length + " ms) — retomando");
             showFinishedHandled = false;

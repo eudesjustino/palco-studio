@@ -70,7 +70,7 @@ public final class AppContext implements AutoCloseable {
         }
         queueStore.attach(playlist);
         this.streamResolver = new YtDlpStreamResolver(ytDlp, downloadStore, settingsStore::settings);
-        this.playback = new PlaybackService(streamResolver, playlist, downloadService, downloadStore,
+        this.playback = new PlaybackService(streamResolver, playlist, downloadStore,
                 settingsStore, settingsStore::settings, paths.appHome());
         this.thumbnails = new ThumbnailService(paths.thumbnailsDir());
         // Miniaturas não ficam para sempre: limpeza por idade/tamanho ao iniciar e a cada 6 h.

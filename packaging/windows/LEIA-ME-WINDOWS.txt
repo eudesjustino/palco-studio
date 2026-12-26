@@ -56,11 +56,13 @@ REPRODUCAO
 - Player VLC (vlcj) embutido nas duas telas. Online por padrao; video
   ja baixado toca do arquivo local; arquivo do computador toca direto do
   disco.
-- Se o VLC recusar o link ou o video nao comecar, o Palco tenta sozinho:
-  (1) perfil padrao com User-Agent de navegador, (2) MP4 H.264 compativel
-  com audio e (3) baixa o video e toca do arquivo local - na previa e no
-  show (no show, a tela mostra "Baixando para tocar do arquivo... N%" e o
-  video comeca ao terminar).
+- Tocar na previa ou no show e SEMPRE online (em tempo real). O Palco
+  nunca baixa o video sozinho: o download so acontece pelo botao BAIXAR da
+  Fila. Se o VLC recusar o link ou o video nao comecar, o Palco tenta
+  sozinho: (1) perfil padrao com User-Agent de navegador e (2) MP4 H.264
+  compativel com audio. Se nada tocar, aparece o aviso "Nao foi possivel
+  tocar ... online. Verifique a conexao ou baixe o video pela Fila para
+  tocar do arquivo baixado." - baixe pela Fila e toque de novo.
 - Vigia de inicio de 6 s: se o player aceita o link mas nada e lido, troca
   de tentativa; stream lento que esta carregando nao e interrompido.
 - Os comandos do VLC (pausar, retomar, arrastar a barra, volume) rodam
@@ -73,8 +75,12 @@ REPRODUCAO
   Clicar de novo no mesmo video que ja esta tocando (ou carregando) nao
   reinicia nada; na previa, o clique apenas retoma se estiver pausada.
 - Se o VLC avisar "fim" muito antes do fim real do video (o stream
-  caiu no meio), o Palco nao encerra o show: tenta outro formato e, se
-  precisar, baixa o video e retoma do ponto em que o show comecou.
+  caiu no meio), o Palco nao encerra o show: retoma do ponto em que o show
+  comecou (repetindo a tentativa em modo seek quando o show veio da
+  previa, ou tentando outro formato). Nunca baixa o video.
+- "Tocar no Show" continua do ponto da previa: o telao abre no ponto
+  pedido (a imagem pode cair alguns segundos antes, no quadro-chave
+  anterior) e comeca a tocar em menos de 1 s na maioria dos casos.
 - Abertura rapida: o primeiro item da fila e cada linha (ao passar o
   mouse) ja sao resolvidos, o proximo video e preparado enquanto o atual
   toca, e a tela do show abre no instante do clique.

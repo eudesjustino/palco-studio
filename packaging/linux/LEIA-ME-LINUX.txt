@@ -32,16 +32,21 @@ faz hoje:
   navegador, pasta de downloads (com subpasta do dia).
 - Creditos: link no rodape (IASD - Igreja Adventista do Setimo Dia, Autor: Eudes
   Justino, e-mail eudesjustino@gmail.com, versao do app).
-- Reproducao: VLC (vlcj) embutido; online por padrao, baixado toca do arquivo
-  local; escada de tentativas (perfil padrao com User-Agent de navegador, MP4
-  H.264 compativel, download e toca do arquivo local) na previa e no show; vigia
-  de inicio de 6 s; comandos do VLC fora da thread da interface (a tela nao
-  trava); vale sempre o ultimo pedido (pedido antigo cancela o yt-dlp e solta o
-  player anterior; repetir o mesmo video nao reinicia); fim prematuro do stream
-  e tratado como falha e retomado; player novo so depois de liberar o anterior;
-  pre-resolucao do 1o item
-  da fila e ao passar o mouse; log em logs/palco.log com tempos e vigia de
-  interface ("[ui] Interface travada ha N ms").
+- Reproducao: VLC (vlcj) embutido; tocar na previa ou no show e sempre online
+  (em tempo real) e o app nunca baixa o video sozinho - o download so acontece
+  pelo botao BAIXAR da Fila; video ja baixado toca do arquivo local; escada de
+  tentativas (perfil padrao com User-Agent de navegador, MP4 H.264 compativel)
+  na previa e no show e, se nada tocar, aviso orientando a baixar pela Fila;
+  "Tocar no Show" continua do ponto da previa (o telao abre no ponto pedido e
+  comeca a tocar em menos de 1 s na maioria dos casos; se o :start-time falhar
+  num stream DASH, a mesma tentativa e repetida em modo seek); vigia de inicio
+  de 6 s; comandos do VLC fora da thread da interface (a tela nao trava); vale
+  sempre o ultimo pedido (pedido antigo cancela o yt-dlp e solta o player
+  anterior; repetir o mesmo video nao reinicia); fim prematuro do stream e
+  tratado como falha e retomado do ponto inicial; player novo so depois de
+  liberar o anterior; pre-resolucao do 1o item da fila e ao passar o mouse; log
+  em logs/palco.log com tempos e vigia de interface ("[ui] Interface travada ha
+  N ms").
 - Download com yt-dlp + ffmpeg ate 1080p, com porcentagem e cancelar; cookies do
   navegador padrao usados sozinhos quando o YouTube pede verificacao.
 - Miniaturas com limpeza automatica (14 dias / 800 imagens / 60 MB); tela de
