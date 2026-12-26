@@ -14,8 +14,8 @@ Tudo fica na página de releases: **[github.com/eudesjustino/palco-studio/releas
 
 | Arquivo | Para quê |
 |---|---|
-| [`PalcoStudio-Windows-x64.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Windows-x64.zip) (199 MB) | Pacote pronto para Windows 64 bits. Extraia o ZIP e abra **`Palco Studio.exe`** (ou `Iniciar Palco Studio.bat`). |
-| [`PalcoStudio-Linux-x64.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Linux-x64.zip) (16 MB) | Pacote para Linux x64 (usa Java 21 e VLC do sistema). Execute `./iniciar-palco-studio.sh`. |
+| [`PalcoStudio-Windows-x64.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Windows-x64.zip) (197 MB) | Pacote pronto para Windows 64 bits. Extraia o ZIP e abra **`Palco Studio.exe`** (ou `Iniciar Palco Studio.bat`). |
+| [`PalcoStudio-Linux-x64.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Linux-x64.zip) (14 MB) | Pacote para Linux x64 (usa Java 21 e VLC do sistema). Execute `./iniciar-palco-studio.sh`. |
 | [`PalcoStudio-Plugin-1.0.0.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Plugin-1.0.0.zip) | Plugin do navegador Chrome/Edge (também vem na pasta `plugin/` do pacote). |
 | [`PalcoStudio-1.0.0-fontes.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-1.0.0-fontes.zip) | Código-fonte Maven + plugin. |
 
