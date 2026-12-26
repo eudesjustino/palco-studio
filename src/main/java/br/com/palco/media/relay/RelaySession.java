@@ -1,0 +1,153 @@
+package br.com.palco.media.relay;
+
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Uma mídia aberta no {@link MediaRelay}: a faixa de vídeo e, quando o
+ * yt-dlp entrega vídeo e áudio separados (DASH), a faixa de áudio. Cada uma
+ * vira um endereço local que o VLC abre como se fosse um arquivo comum.
+ */
+public final class RelaySession implements AutoCloseable {
+    /** Bytes de vídeo que precisam existir para o VLC começar a tocar. */
+    public static final long FIRST_VIDEO_BYTES = 128 * 1024;
+    /** Bytes de áudio que precisam existir para o escravo de áudio começar junto. */
+    public static final long FIRST_AUDIO_BYTES = 48 * 1024;
+
+    private final String id;
+    private final RelayTrack video;
+    private final RelayTrack audio;
+    private final String videoUrl;
+    private final String audioUrl;
+    private final AtomicBoolean closed = new AtomicBoolean();
+    private final Runnable onClose;
+
+    RelaySession(String id, String videoUrl, RelayTrack video, String audioUrl, RelayTrack audio, Runnable onClose) {
+        this.id = id;
+        this.video = video;
+        this.audio = audio;
+        this.videoUrl = videoUrl;
+        this.audioUrl = audioUrl;
+        this.onClose = onClose;
+    }
+
+    RelayTrack videoTrack() {
+        return video;
+    }
+
+    RelayTrack audioTrack() {
+        return audio;
+    }
+
+    /** URL local do vídeo (ou do arquivo único, quando não há faixa de áudio separada). */
+    public String videoUrl() {
+        return videoUrl;
+    }
+
+    /** URL local do áudio (DASH), ou {@code null} quando o stream é um arquivo único. */
+    public String audioUrl() {
+        return audioUrl;
+    }
+
+    public boolean hasAudio() {
+        return audio != null;
+    }
+
+    /**
+     * Espera os primeiros bytes das faixas (vídeo e áudio) chegarem ao cache.
+     * Devolve {@code true} quando o VLC já tem o que precisa para começar.
+     */
+    public boolean awaitReady(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+        if (!video.awaitReady(FIRST_VIDEO_BYTES, timeoutMs)) {
+            return false;
+        }
+        if (audio != null) {
+            // O áudio é esperado, mas não atrasa o início: se ainda não chegou,
+            // o VLC fica aguardando no endereço local até os bytes chegarem.
+            long left = Math.max(0, Math.min(250, deadline - System.currentTimeMillis()));
+            audio.awaitReady(FIRST_AUDIO_BYTES, left);
+            String audioError = audio.error();
+            if (audioError != null && audio.position() == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Bytes de vídeo já baixados (posição absoluta no arquivo do upstream),
+     * usado pela barra de buffer da interface.
+     */
+    public long downloadedBytes() {
+        return video.position();
+    }
+
+    /** Tamanho total do vídeo em bytes, ou 0 se o servidor não informou. */
+    public long totalBytes() {
+        long t = video.total();
+        return Math.max(0, t);
+    }
+
+    /** Primeiro erro fatal do upstream (link recusado, conexão perdida), ou {@code null}. */
+    public String error() {
+        String e = video.error();
+        if (e != null) {
+            return e;
+        }
+        return audio != null ? audio.error() : null;
+    }
+
+    /**
+     * Offset aproximado (em bytes do vídeo) correspondente a um instante,
+     * para a barra de buffer continuar coerente depois de um seek.
+     */
+    public long offsetForTime(long millis, long lengthMillis) {
+        long total = totalBytes();
+        if (total > 0 && lengthMillis > 0 && millis >= 0) {
+            double frac = Math.min(1.0, (double) millis / (double) lengthMillis);
+            return (long) (frac * total);
+        }
+        return downloadedBytes();
+    }
+
+    /** Texto curto para os logs: "vídeo 640 KB/12,3 MB, áudio 96 KB/1,2 MB". */
+    public String describe() {
+        StringBuilder sb = new StringBuilder(video.describe());
+        if (audio != null) {
+            sb.append(", ").append(audio.describe());
+        }
+        return sb.toString();
+    }
+
+    /** Fecha a sessão em segundo plano (não bloqueia a thread da interface). */
+    public void closeAsync() {
+        if (closed.get()) {
+            return;
+        }
+        Thread.ofVirtual().name("palco-relay-close-" + id).start(this::close);
+    }
+
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            video.close();
+        } finally {
+            if (audio != null) {
+                try {
+                    audio.close();
+                } catch (RuntimeException ignored) {
+                }
+            }
+            onClose.run();
+        }
+    }
+
+    @Override
+    public String toString() {
+        return String.format(Locale.ROOT, "RelaySession[%s %s]", id, describe());
+    }
+}

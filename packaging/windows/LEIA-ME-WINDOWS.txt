@@ -56,15 +56,24 @@ REPRODUCAO
 - Player VLC (vlcj) embutido nas duas telas. Online por padrao; video
   ja baixado toca do arquivo local; arquivo do computador toca direto do
   disco.
-- Tocar na previa ou no show e SEMPRE online (em tempo real). O Palco
-  nunca baixa o video sozinho: o download so acontece pelo botao BAIXAR da
-  Fila. Se o VLC recusar o link ou o video nao comecar, o Palco tenta
-  sozinho: (1) perfil padrao com User-Agent de navegador e (2) MP4 H.264
-  compativel com audio. Se nada tocar, aparece o aviso "Nao foi possivel
-  tocar ... online. Verifique a conexao ou baixe o video pela Fila para
-  tocar do arquivo baixado." - baixe pela Fila e toque de novo.
-- Vigia de inicio de 6 s: se o player aceita o link mas nada e lido, troca
-  de tentativa; stream lento que esta carregando nao e interrompido.
+- Tocar na previa ou no show e SEMPRE online (em tempo real), mas quem
+  fala com o YouTube e o Palco, nao o VLC: cada stream (video e, no DASH,
+  o audio) e baixado pelo app para um buffer local (tmp\relay) e o VLC le
+  de http://127.0.0.1:<porta>/r/<sessao>/v (e /a) como se fosse um
+  arquivo. O video comeca assim que os primeiros bytes chegam ao buffer
+  (o resto continua baixando enquanto toca, ate 32 MB a frente). Se a
+  conexao cair no meio, o relay reconecta de onde parou sem o VLC
+  perceber; arrastar a barra reinicia o download direto no ponto pedido.
+  O Palco nunca baixa o video para a pasta de downloads sozinho: isso so
+  acontece pelo botao BAIXAR da Fila (o buffer do relay e temporario e
+  apagado ao trocar de video e ao fechar o app). Se o stream nao tocar, o
+  Palco tenta sozinho: (1) perfil padrao (DASH: video + audio) e (2) MP4
+  H.264 compativel com audio. Se nada tocar, aparece o aviso "Nao foi
+  possivel tocar ... online. Verifique a conexao ou baixe o video pela
+  Fila para tocar do arquivo baixado." - baixe pela Fila e toque de novo.
+- Vigia de inicio de 6 s: se o player aceita o stream mas nada e lido (nem
+  o relay baixa bytes novos), troca de tentativa; stream lento que esta
+  carregando nao e interrompido.
 - Os comandos do VLC (pausar, retomar, arrastar a barra, volume) rodam
   fora da thread da interface, e o player novo so e criado depois que o
   anterior termina de ser liberado: a tela nao trava.
@@ -80,10 +89,12 @@ REPRODUCAO
   previa, ou tentando outro formato). Nunca baixa o video.
 - "Tocar no Show" continua do ponto da previa: o telao abre no ponto
   pedido (a imagem pode cair alguns segundos antes, no quadro-chave
-  anterior) e comeca a tocar em menos de 1 s na maioria dos casos.
+  anterior) e o relay ja comeca o download nesse ponto.
 - Abertura rapida: o primeiro item da fila e cada linha (ao passar o
   mouse) ja sao resolvidos, o proximo video e preparado enquanto o atual
-  toca, e a tela do show abre no instante do clique.
+  toca, e a tela do show abre no instante do clique. No caminho online o
+  VLC abre o relay na hora e espera os primeiros bytes dentro do proprio
+  relay, sem somar o tempo de abertura do player ao tempo de rede.
 - Download com yt-dlp + ffmpeg (ate 1080p, video e audio juntos num unico
   MP4), com porcentagem, cancelar e pasta configuravel com subpasta do
   dia. Ao remover o item (ou limpar a fila), o arquivo baixado e apagado.

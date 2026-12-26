@@ -33,19 +33,26 @@ faz hoje:
 - Creditos: link no rodape (IASD - Igreja Adventista do Setimo Dia, Autor: Eudes
   Justino, e-mail eudesjustino@gmail.com, versao do app).
 - Reproducao: VLC (vlcj) embutido; tocar na previa ou no show e sempre online
-  (em tempo real) e o app nunca baixa o video sozinho - o download so acontece
-  pelo botao BAIXAR da Fila; video ja baixado toca do arquivo local; escada de
-  tentativas (perfil padrao com User-Agent de navegador, MP4 H.264 compativel)
-  na previa e no show e, se nada tocar, aviso orientando a baixar pela Fila;
-  "Tocar no Show" continua do ponto da previa (o telao abre no ponto pedido e
-  comeca a tocar em menos de 1 s na maioria dos casos; se o :start-time falhar
-  num stream DASH, a mesma tentativa e repetida em modo seek); vigia de inicio
-  de 6 s; comandos do VLC fora da thread da interface (a tela nao trava); vale
-  sempre o ultimo pedido (pedido antigo cancela o yt-dlp e solta o player
-  anterior; repetir o mesmo video nao reinicia); fim prematuro do stream e
-  tratado como falha e retomado do ponto inicial; player novo so depois de
-  liberar o anterior; pre-resolucao do 1o item da fila e ao passar o mouse; log
-  em logs/palco.log com tempos e vigia de interface ("[ui] Interface travada ha
+  (em tempo real), mas quem fala com o YouTube e o Palco, nao o VLC: cada
+  stream (video e, no DASH, o audio) e baixado pelo app para um buffer local
+  (tmp/relay) e o VLC le de http://127.0.0.1:<porta>/r/<sessao>/v (e /a) como
+  se fosse um arquivo. O video comeca assim que os primeiros bytes chegam ao
+  buffer (o resto continua baixando enquanto toca, ate 32 MB a frente); se a
+  conexao cair no meio, o relay reconecta de onde parou sem o VLC perceber;
+  arrastar a barra reinicia o download direto no ponto pedido. O app nunca
+  baixa o video para a pasta de downloads sozinho - isso so acontece pelo
+  botao BAIXAR da Fila (o buffer do relay e temporario e apagado ao trocar de
+  video e ao fechar o app); video ja baixado toca do arquivo local; escada de
+  tentativas (perfil padrao DASH video+audio, MP4 H.264 compativel) na previa
+  e no show e, se nada tocar, aviso orientando a baixar pela Fila; "Tocar no
+  Show" continua do ponto da previa (o relay ja comeca o download nesse
+  ponto); vigia de inicio de 6 s (sem leitura nova, inclusive do relay);
+  comandos do VLC fora da thread da interface (a tela nao trava); vale sempre
+  o ultimo pedido (pedido antigo cancela o yt-dlp e solta o player anterior;
+  repetir o mesmo video nao reinicia); fim prematuro do stream e tratado como
+  falha e retomado do ponto inicial; player novo so depois de liberar o
+  anterior; pre-resolucao do 1o item da fila e ao passar o mouse; log em
+  logs/palco.log com tempos e vigia de interface ("[ui] Interface travada ha
   N ms").
 - Download com yt-dlp + ffmpeg ate 1080p, com porcentagem e cancelar; cookies do
   navegador padrao usados sozinhos quando o YouTube pede verificacao.

@@ -54,16 +54,16 @@ public final class PlayerSession {
 
     private static final boolean SEEK_DEBUG = Boolean.getBoolean("palco.seek.debug");
 
+    /** Cache do VLC para arquivo local (vídeo já baixado). */
+    private static final String LOCAL_CACHING = ":file-caching=200";
     /**
-     * User-Agent de navegador para o VLC quando o servidor recusa o padrão do
-     * player ("VLC/3.0.21 LibVLC/3.0.21"). As URLs que o YouTube entrega ao
-     * cliente web costumam ser recusadas (403) para clientes que não parecem
-     * um navegador; repetir a reprodução com este User-Agent resolve a maioria
-     * desses casos.
+     * Cache do VLC para o relay local. O relay já entrega os bytes na hora
+     * (estão no disco), então um cache curto basta: o vídeo começa assim que
+     * os primeiros bytes do buffer chegam.
      */
-    public static final String BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private static final String YOUTUBE_REFERRER = "https://www.youtube.com/";
+    private static final String RELAY_CACHING = ":network-caching=250";
+    /** Cache do VLC para o áudio DASH (também vem do relay local). */
+    private static final String RELAY_AUDIO_CACHING = ":network-caching=200";
 
     private final EmbeddedMediaPlayer player;
     private final String name;
@@ -177,42 +177,27 @@ public final class PlayerSession {
         });
     }
 
-    public boolean play(ResolvedStream stream, int volume) {
-        return play(stream, volume, false);
+    public boolean play(PlaybackSource source, int volume) {
+        return play(source, volume, 0L, false);
+    }
+
+    public boolean play(PlaybackSource source, int volume, long startMillis) {
+        return play(source, volume, startMillis, false);
     }
 
     /**
-     * @param browserUserAgent quando {@code true} e o stream é remoto, o VLC se
-     *                         apresenta como um navegador (User-Agent + Referer
-     *                         do YouTube) ao buscar o vídeo.
-     */
-    public boolean play(ResolvedStream stream, int volume, boolean browserUserAgent) {
-        return play(stream, volume, browserUserAgent, 0L, false);
-    }
-
-    /**
-     * Toca o stream começando em {@code startMillis} (0 = do início).
+     * Toca a mídia começando em {@code startMillis} (0 = do início).
      *
      * <p>O ponto inicial vai como opção {@code :start-time} da mídia — o VLC já
-     * abre a conexão no ponto pedido, sem decodificar o trecho anterior. Quando
-     * vídeo e áudio vêm em conexões separadas (DASH), o áudio é um "slave" da
-     * mesma mídia e herda a opção; em raros casos o VLC encerra a mídia logo ao
-     * abrir com essa opção — nesse caso o chamador repete com
-     * {@code startBySeek = true} (ver {@link #play(ResolvedStream, int, boolean, long, boolean)}).</p>
+     * pede ao relay o trecho a partir do ponto, sem decodificar o anterior. Em
+     * raros casos o VLC encerra a mídia logo ao abrir com essa opção; nesse
+     * caso o chamador repete com {@code startBySeek = true} (o VLC abre do 0 e
+     * é posicionado em {@code startMillis} assim que o vídeo começa).</p>
+     *
+     * <p>O VLC não fala com a internet: ou toca um arquivo local, ou um
+     * endereço do relay ({@code 127.0.0.1}) que o próprio app alimenta.</p>
      */
-    public boolean play(ResolvedStream stream, int volume, boolean browserUserAgent, long startMillis) {
-        return play(stream, volume, browserUserAgent, startMillis, false);
-    }
-
-    /**
-     * @param startBySeek quando {@code true}, ignora {@code :start-time}: a mídia
-     *                    abre do início e é posicionada em {@code startMillis} assim
-     *                    que o vídeo realmente começa (primeiro tempo > 0). É o
-     *                    caminho alternativo para quando o VLC não lida bem com
-     *                    {@code :start-time} num stream DASH (vídeo + áudio slave).
-     */
-    public boolean play(ResolvedStream stream, int volume, boolean browserUserAgent, long startMillis,
-                        boolean startBySeek) {
+    public boolean play(PlaybackSource source, int volume, long startMillis, boolean startBySeek) {
         if (released) {
             return false;
         }
@@ -221,34 +206,30 @@ public final class PlayerSession {
         List<String> startOptions = startMillis > 0 && !startBySeek
                 ? List.of(String.format(java.util.Locale.ROOT, ":start-time=%.3f", startMillis / 1000.0))
                 : List.of();
-        boolean browser = browserUserAgent && !stream.local();
-        List<String> browserOptions = browser
-                ? List.of(":http-user-agent=" + BROWSER_USER_AGENT, ":http-referrer=" + YOUTUBE_REFERRER)
-                : List.of();
         boolean ok;
-        if (stream.local()) {
-            List<String> options = baseOptions(":file-caching=200");
+        if (source.local()) {
+            List<String> options = baseOptions(LOCAL_CACHING);
             options.addAll(startOptions);
-            ok = player.media().play(stream.localFile().toAbsolutePath().toString(), options.toArray(String[]::new));
-        } else if (stream.audioUrl() != null && !stream.audioUrl().isBlank()) {
-            // Vídeo e áudio em conexões separadas (DASH). O áudio entra como
-            // "slave" da mídia (libvlc_media_add_slave), o mecanismo suportado
-            // pelo VLC 3 — a opção textual :input-slave não funciona em todas
-            // as plataformas.
-            List<String> options = baseOptions(concat(":network-caching=450", ":http-reconnect", browserOptions).toArray(String[]::new));
+            ok = player.media().play(source.localFile().toAbsolutePath().toString(), options.toArray(String[]::new));
+        } else if (source.hasAudio()) {
+            // Vídeo e áudio em faixas separadas (DASH), ambas servidas pelo
+            // relay local. O áudio entra como "slave" da mídia
+            // (libvlc_media_add_slave), o mecanismo suportado pelo VLC 3 — a
+            // opção textual :input-slave não funciona em todas as plataformas.
+            List<String> options = baseOptions(RELAY_CACHING, RELAY_AUDIO_CACHING);
             options.addAll(startOptions);
-            ok = player.media().prepare(stream.mediaUrl(), options.toArray(String[]::new));
+            ok = player.media().prepare(source.mediaUrl(), options.toArray(String[]::new));
             if (ok) {
                 if (!silent) {
-                    player.media().addSlave(MediaSlaveType.AUDIO, stream.audioUrl(), true);
+                    player.media().addSlave(MediaSlaveType.AUDIO, source.audioUrl(), true);
                 }
                 player.controls().play();
             }
         } else {
-            // Arquivo progressivo único: buffer curto para começar quase imediatamente.
-            List<String> options = baseOptions(concat(":network-caching=300", ":http-reconnect", browserOptions).toArray(String[]::new));
+            // Faixa única servida pelo relay local.
+            List<String> options = baseOptions(RELAY_CACHING);
             options.addAll(startOptions);
-            ok = player.media().play(stream.mediaUrl(), options.toArray(String[]::new));
+            ok = player.media().play(source.mediaUrl(), options.toArray(String[]::new));
         }
         applyAudio();
         return ok;
@@ -272,14 +253,6 @@ public final class PlayerSession {
             } catch (RuntimeException ignored) {
             }
         });
-    }
-
-    private static List<String> concat(String first, String second, List<String> rest) {
-        List<String> all = new ArrayList<>(2 + rest.size());
-        all.add(first);
-        all.add(second);
-        all.addAll(rest);
-        return all;
     }
 
     private List<String> baseOptions(String... extra) {

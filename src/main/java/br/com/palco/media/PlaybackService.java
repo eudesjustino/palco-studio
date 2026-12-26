@@ -5,6 +5,8 @@ import br.com.palco.core.Diag;
 import br.com.palco.core.SettingsStore;
 import br.com.palco.domain.Video;
 import br.com.palco.download.DownloadStore;
+import br.com.palco.media.relay.MediaRelay;
+import br.com.palco.media.relay.RelaySession;
 import br.com.palco.playlist.PlaylistService;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
@@ -22,6 +24,7 @@ import javafx.beans.property.StringProperty;
 import javafx.scene.image.ImageView;
 import javafx.util.Duration;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -41,13 +44,26 @@ import java.util.function.Supplier;
 public final class PlaybackService {
     /**
      * Formas de tocar online, em ordem — a primeira que o VLC aceitar é a que
-     * toca: (0) perfil padrão com User-Agent de navegador (o YouTube recusa
-     * muitas URLs para o User-Agent do VLC); (1) perfil compatível (MP4 H.264
-     * único) com User-Agent de navegador. Se nenhuma começar a tocar, o erro é
-     * mostrado ao operador — o app nunca baixa o vídeo sozinho; download só pela
-     * Fila (e, quando o vídeo está baixado, o arquivo local tem prioridade).
+     * toca: (0) perfil padrão (DASH: vídeo e áudio em faixas separadas,
+     * servidas pelo relay local); (1) perfil compatível (MP4 H.264 único). Se
+     * nenhuma começar a tocar, o erro é mostrado ao operador — o app nunca
+     * baixa o vídeo sozinho; download só pela Fila (e, quando o vídeo está
+     * baixado, o arquivo local tem prioridade).
+     *
+     * <p>O VLC nunca fala com o YouTube: cada stream remoto é baixado pelo
+     * próprio app num buffer local ({@link MediaRelay}) e entregue ao VLC por
+     * {@code 127.0.0.1} — o vídeo começa assim que os primeiros bytes chegam,
+     * a conexão se refaz sozinha se cair no meio e o seek reinicia o download
+     * direto no ponto pedido.</p>
      */
     private static final int MAX_ONLINE_ATTEMPTS = 2;
+    /**
+     * O VLC abre o relay na hora, sem esperar os primeiros bytes: o relay segura
+     * o pedido até os bytes chegarem (até 15 s), então o tempo de abertura do
+     * player corre em paralelo com o tempo de rede. Só uma espera mínima, para
+     * pegar de imediato um link já recusado (403) sem chegar a abrir o player.
+     */
+    private static final long RELAY_START_WAIT_MS = 40;
     /** Intervalo entre as verificações do vigia de início (prévia e show). */
     private static final long WATCH_POLL_MS = 400;
     /**
@@ -137,12 +153,16 @@ public final class PlaybackService {
     private long mirrorLastSeekAt;
     /** Stream do show em andamento (para (re)iniciar o espelho quando a tela "Ao vivo" abre). */
     private ResolvedStream showStream;
-    private boolean showBrowserUa;
     /** O espelho só toca quando a tela "Ao vivo" do operador está aberta. */
     private boolean mirrorVisible;
     private boolean attached;
     private volatile long previewTotalBytes;
     private volatile long showTotalBytes;
+    /** Relay local (criado sob demanda): baixa o stream e o entrega ao VLC por 127.0.0.1. */
+    private MediaRelay mediaRelay;
+    private RelaySession previewRelay;
+    private RelaySession showRelay;
+    private RelaySession mirrorRelay;
     private final BufferTracker previewBuffer = new BufferTracker();
     private final BufferTracker showBuffer = new BufferTracker();
     /** Liberações de players (stop + release do VLC) ainda em andamento. */
@@ -321,7 +341,7 @@ public final class PlaybackService {
 
                 @Override
                 public void onTime(long millis) {
-                    long read = previewSession == null ? -1 : previewSession.readBytes();
+                    long read = previewBytesRead();
                     Platform.runLater(() -> {
                         previewTime.set(millis);
                         previewBuffered.set(previewBuffer.update(millis, previewLength.get(), read));
@@ -387,7 +407,7 @@ public final class PlaybackService {
 
                 @Override
                 public void onTime(long millis) {
-                    long read = showSession == null ? -1 : showSession.readBytes();
+                    long read = showBytesRead();
                     Platform.runLater(() -> {
                         showTime.set(millis);
                         showBuffered.set(showBuffer.update(millis, showLength.get(), read));
@@ -423,8 +443,23 @@ public final class PlaybackService {
     private PlayerSession newMirrorSession() {
         PlayerSession session = new PlayerSession(vlcEngine, showMirrorImageView, "mirror", true, new PlayerSession.Listener() {
                 @Override
+                public void onPlaying() {
+                    Diag.log("play", "Espelho: começou a tocar");
+                }
+
+                @Override
                 public void onTime(long millis) {
                     Platform.runLater(() -> syncMirror(millis));
+                }
+
+                @Override
+                public void onError() {
+                    Diag.log("play", "Espelho: o player reportou erro");
+                }
+
+                @Override
+                public void onFinished() {
+                    Diag.log("play", "Espelho: fim da mídia");
                 }
             });
         session.setMute(true);
@@ -439,6 +474,8 @@ public final class PlaybackService {
     private void resetPreviewSession() {
         dispose(previewSession);
         previewSession = null;
+        closeRelay(previewRelay);
+        previewRelay = null;
     }
 
     /** Descarta os players do show e do espelho; o próximo show cria players novos. */
@@ -452,6 +489,54 @@ public final class PlaybackService {
         showSession = null;
         dispose(mirrorSession);
         mirrorSession = null;
+        closeRelay(showRelay);
+        showRelay = null;
+        closeRelay(mirrorRelay);
+        mirrorRelay = null;
+    }
+
+    /**
+     * Relay local (criado na primeira reprodução online). Fica no app inteiro:
+     * um servidor em 127.0.0.1, porta efêmera, que serve ao VLC o que o app
+     * baixa do YouTube.
+     */
+    private synchronized MediaRelay relay() {
+        if (mediaRelay == null) {
+            try {
+                mediaRelay = new MediaRelay(appHome.resolve("tmp"));
+                Diag.log("play", "Relay local iniciado em 127.0.0.1:" + mediaRelay.port());
+            } catch (IOException e) {
+                throw new IllegalStateException("Não foi possível abrir o buffer local de vídeo: " + e.getMessage(), e);
+            }
+        }
+        return mediaRelay;
+    }
+
+    /** Fecha uma sessão do relay em segundo plano (não bloqueia a interface). */
+    private static void closeRelay(RelaySession relay) {
+        if (relay != null) {
+            relay.closeAsync();
+        }
+    }
+
+    /** Bytes já baixados para a prévia (posição no buffer do relay, ou leitura do VLC no arquivo local). */
+    private long previewBytesRead() {
+        RelaySession relay = previewRelay;
+        if (relay != null) {
+            return relay.downloadedBytes();
+        }
+        PlayerSession session = previewSession;
+        return session == null ? -1 : session.readBytes();
+    }
+
+    /** Bytes já baixados para o show (posição no buffer do relay, ou leitura do VLC no arquivo local). */
+    private long showBytesRead() {
+        RelaySession relay = showRelay;
+        if (relay != null) {
+            return relay.downloadedBytes();
+        }
+        PlayerSession session = showSession;
+        return session == null ? -1 : session.readBytes();
     }
 
     /**
@@ -558,12 +643,14 @@ public final class PlaybackService {
 
     /**
      * Resolve o vídeo em segundo plano e manda a prévia tocar, com uma escada de
-     * tentativas quando o VLC recusa o stream:
+     * tentativas quando o stream não fica pronto:
      * <ol>
-     *   <li>perfil padrão com User-Agent/Referer de navegador (o YouTube responde
-     *       403 ao User-Agent do VLC em muitas URLs);</li>
-     *   <li>formato compatível (MP4 H.264 progressivo) com User-Agent de navegador.</li>
+     *   <li>perfil padrão (DASH: vídeo e áudio em faixas separadas, baixadas pelo
+     *       app e servidas ao VLC pelo relay local);</li>
+     *   <li>formato compatível (MP4 H.264 progressivo).</li>
      * </ol>
+     * O relay só precisa dos primeiros bytes para o VLC começar: o restante do
+     * vídeo continua sendo baixado enquanto toca.
      * O app não baixa o vídeo sozinho: esgotadas as tentativas, mostra o erro
      * (o download é só pela Fila).
      * O player só é criado depois que o anterior terminar de ser liberado. Se a
@@ -571,7 +658,6 @@ public final class PlaybackService {
      * com o quadro do vídeo anterior).
      */
     private void resolveAndPlayPreview(Video video, long gen, int attempt) {
-        boolean browserUa = true;
         boolean compatible = attempt >= 1;
         // Se outro vídeo for pedido antes deste terminar, o yt-dlp é encerrado e
         // este pedido é descartado (vale sempre o pedido mais novo).
@@ -600,29 +686,91 @@ public final class PlaybackService {
                 });
                 return;
             }
-            awaitReleases();
-            Platform.runLater(() -> {
-                if (gen != previewGen.get()) {
+            if (gen != previewGen.get()) {
+                return;
+            }
+            // Online: quem baixa é o app (relay local). Espera só os primeiros
+            // bytes — o suficiente para o VLC começar — e segue baixando o resto
+            // enquanto o vídeo toca.
+            RelaySession relay = null;
+            if (!stream.local()) {
+                long openedAt = System.nanoTime();
+                try {
+                    relay = relay().open(stream);
+                } catch (RuntimeException e) {
+                    String why = messageOf(e);
+                    Platform.runLater(() -> {
+                        if (gen != previewGen.get()) {
+                            return;
+                        }
+                        Diag.log("play", "Prévia " + video.id + ": buffer local falhou: " + why);
+                        handlePreviewFailure();
+                    });
                     return;
                 }
-                if (previewSession == null) {
-                    previewSession = newPreviewSession();
+                boolean ready = relay.awaitReady(RELAY_START_WAIT_MS);
+                if (gen != previewGen.get()) {
+                    relay.closeAsync();
+                    Diag.log("play", "Prévia " + video.id + ": pedido anterior descartado (outro vídeo foi pedido)");
+                    return;
                 }
-                previewAttempt = attempt;
-                previewFailureAttempt = -1;
-                previewTotalBytes = stream.totalBytes();
-                previewBuffer.start(stream.totalBytes());
-                Diag.log("play", "Prévia " + video.id + ": tentativa " + attempt + " (" + profileLabel(stream, browserUa) + ")");
-                PlayerSession session = previewSession;
-                boolean ok = session.play(stream, settings.get().previewVolume, browserUa);
-                Diag.log("play", "Prévia " + video.id + ": VLC " + (ok ? "aceitou o stream" : "recusou o stream"));
-                if (!ok) {
-                    handlePreviewFailure();
-                } else {
-                    armPreviewWatchdog(gen, attempt, session);
+                if (!ready && relay.error() != null) {
+                    String why = relay.error();
+                    relay.closeAsync();
+                    Platform.runLater(() -> {
+                        if (gen != previewGen.get()) {
+                            return;
+                        }
+                        Diag.log("play", "Prévia " + video.id + ": servidor de vídeo recusou: " + why);
+                        handlePreviewFailure();
+                    });
+                    return;
                 }
+                Diag.log("play", "Prévia " + video.id + (ready
+                        ? ": primeiros bytes no buffer em " + (System.nanoTime() - openedAt) / 1_000_000 + " ms"
+                        : ": primeiros bytes ainda chegando; o VLC já vai abrir o relay")
+                        + " (" + relay.describe() + ")");
+            }
+            awaitReleases();
+            RelaySession finalRelay = relay;
+            Platform.runLater(() -> {
+                if (gen != previewGen.get()) {
+                    closeRelay(finalRelay);
+                    return;
+                }
+                beginPreviewPlayback(gen, video, stream, finalRelay, attempt);
             });
         });
+    }
+
+    /** Manda a prévia tocar com o que o relay já tem no buffer (os primeiros bytes). */
+    private void beginPreviewPlayback(long gen, Video video, ResolvedStream stream, RelaySession relay, int attempt) {
+        if (gen != previewGen.get()) {
+            closeRelay(relay);
+            return;
+        }
+        if (previewSession == null) {
+            previewSession = newPreviewSession();
+        }
+        previewAttempt = attempt;
+        previewFailureAttempt = -1;
+        closeRelay(previewRelay);
+        previewRelay = relay;
+        long total = relay != null ? relay.totalBytes() : stream.totalBytes();
+        previewTotalBytes = total;
+        previewBuffer.start(total);
+        PlaybackSource source = relay != null
+                ? PlaybackSource.online(relay.videoUrl(), relay.audioUrl(), total)
+                : PlaybackSource.local(stream.localFile());
+        Diag.log("play", "Prévia " + video.id + ": tentativa " + attempt + " (" + profileLabel(stream, relay) + ")");
+        PlayerSession session = previewSession;
+        boolean ok = session.play(source, settings.get().previewVolume);
+        Diag.log("play", "Prévia " + video.id + ": VLC " + (ok ? "aceitou o stream" : "recusou o stream"));
+        if (!ok) {
+            handlePreviewFailure();
+        } else {
+            armPreviewWatchdog(gen, attempt, session);
+        }
     }
 
     /**
@@ -634,7 +782,7 @@ public final class PlaybackService {
      */
     private void armPreviewWatchdog(long gen, int attempt, PlayerSession session) {
         stopPreviewWatch();
-        long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis()};
+        long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis(), -1};
         previewWatch = new Timeline(new KeyFrame(Duration.millis(WATCH_POLL_MS), e -> {
             Video video = previewVideo.get();
             if (gen != previewGen.get() || previewAttempt != attempt || video == null || previewSession != session) {
@@ -647,8 +795,13 @@ public final class PlaybackService {
             }
             long now = System.currentTimeMillis();
             long read = session.readBytes();
-            if (read > state[1]) {
-                state[1] = read;
+            RelaySession relay = previewRelay;
+            long buffered = relay == null ? -1 : relay.downloadedBytes();
+            // Conta como progresso o VLC ler bytes novos ou o relay baixar mais
+            // (rede lenta não é VLC travado).
+            if (read > state[1] || buffered > state[3]) {
+                state[1] = Math.max(state[1], read);
+                state[3] = Math.max(state[3], buffered);
                 state[0] = now;
             }
             if (now - state[0] >= STALL_TIMEOUT_MS || now - state[2] >= START_HARD_LIMIT_MS) {
@@ -672,7 +825,7 @@ public final class PlaybackService {
     /** Mesmo vigia da prévia para a tela do show. */
     private void armShowWatchdog(long gen, int attempt, PlayerSession session) {
         stopShowWatch();
-        long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis()};
+        long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis(), -1};
         showWatch = new Timeline(new KeyFrame(Duration.millis(WATCH_POLL_MS), e -> {
             Video video = showVideo.get();
             if (gen != showGen.get() || showAttempt != attempt || video == null || !showActive.get() || showSession != session) {
@@ -685,8 +838,11 @@ public final class PlaybackService {
             }
             long now = System.currentTimeMillis();
             long read = session.readBytes();
-            if (read > state[1]) {
-                state[1] = read;
+            RelaySession relay = showRelay;
+            long buffered = relay == null ? -1 : relay.downloadedBytes();
+            if (read > state[1] || buffered > state[3]) {
+                state[1] = Math.max(state[1], read);
+                state[3] = Math.max(state[3], buffered);
                 state[0] = now;
             }
             if (now - state[0] >= STALL_TIMEOUT_MS || now - state[2] >= START_HARD_LIMIT_MS) {
@@ -784,12 +940,21 @@ public final class PlaybackService {
     public void seekPreview(long millis) {
         if (vlcAvailable && previewSession != null && previewVideo.get() != null) {
             long target = Math.max(0, millis);
-            long readNow = previewSession.readBytes();
+            long readNow = previewSeekBase(target);
             previewSession.seek(target);
             previewBuffer.onSeek(target, readNow);
             previewBuffered.set(Math.max(target, previewBuffered.get()));
             previewTime.set(target);
         }
+    }
+
+    /** Base (em bytes) da barra de buffer da prévia depois de um seek. */
+    private long previewSeekBase(long target) {
+        RelaySession relay = previewRelay;
+        if (relay != null) {
+            return relay.offsetForTime(target, previewLength.get());
+        }
+        return previewSession == null ? -1 : previewSession.readBytes();
     }
 
     public void stopPreview() {
@@ -798,6 +963,8 @@ public final class PlaybackService {
         if (previewSession != null) {
             previewSession.stopAsync();
         }
+        closeRelay(previewRelay);
+        previewRelay = null;
         previewLoading.set(false);
         previewPlaying.set(false);
         previewVideo.set(null);
@@ -924,9 +1091,12 @@ public final class PlaybackService {
         resolveShow(video, gen, 0);
     }
 
-    /** Resolve o vídeo do show em segundo plano (tentativa 0 = padrão com UA de navegador, 1 = compatível). */
+    /**
+     * Resolve o vídeo do show em segundo plano (tentativa 0 = padrão DASH,
+     * 1 = compatível) e, se for online, abre o relay local e espera só os
+     * primeiros bytes antes de mandar o VLC tocar.
+     */
     private void resolveShow(Video video, long gen, int attempt) {
-        boolean browserUa = true;
         boolean compatible = attempt >= 1;
         java.util.function.BooleanSupplier cancelled = () -> gen != showGen.get() || !showActive.get();
         executor.submit(() -> {
@@ -949,27 +1119,74 @@ public final class PlaybackService {
                 });
                 return;
             }
-            awaitReleases();
-            Platform.runLater(() -> {
-                if (gen != showGen.get()) {
+            if (gen != showGen.get() || !showActive.get()) {
+                return;
+            }
+            RelaySession relay = null;
+            if (!stream.local()) {
+                long openedAt = System.nanoTime();
+                try {
+                    relay = relay().open(stream);
+                } catch (RuntimeException e) {
+                    String why = messageOf(e);
+                    Platform.runLater(() -> {
+                        if (gen != showGen.get()) {
+                            return;
+                        }
+                        Diag.log("play", "Show " + video.id + ": buffer local falhou: " + why);
+                        handleShowFailure("Não foi possível abrir o buffer local do vídeo.");
+                    });
                     return;
                 }
-                beginShowPlayback(gen, stream, browserUa);
+                boolean ready = relay.awaitReady(RELAY_START_WAIT_MS);
+                if (gen != showGen.get() || !showActive.get()) {
+                    relay.closeAsync();
+                    Diag.log("play", "Show " + video.id + ": pedido anterior descartado (outro vídeo foi pedido)");
+                    return;
+                }
+                if (!ready && relay.error() != null) {
+                    String why = relay.error();
+                    relay.closeAsync();
+                    Platform.runLater(() -> {
+                        if (gen != showGen.get()) {
+                            return;
+                        }
+                        Diag.log("play", "Show " + video.id + ": servidor de vídeo recusou: " + why);
+                        handleShowFailure("O servidor de vídeo recusou o link.");
+                    });
+                    return;
+                }
+                Diag.log("play", "Show " + video.id + (ready
+                        ? ": primeiros bytes no buffer em " + (System.nanoTime() - openedAt) / 1_000_000 + " ms"
+                        : ": primeiros bytes ainda chegando; o VLC já vai abrir o relay")
+                        + " (" + relay.describe() + ")");
+            }
+            awaitReleases();
+            RelaySession finalRelay = relay;
+            Platform.runLater(() -> {
+                if (gen != showGen.get()) {
+                    closeRelay(finalRelay);
+                    return;
+                }
+                beginShowPlayback(gen, stream, finalRelay);
             });
         });
     }
 
-    private void beginShowPlayback(long gen, ResolvedStream stream, boolean browserUa) {
+    private void beginShowPlayback(long gen, ResolvedStream stream, RelaySession relay) {
         if (gen != showGen.get()) {
+            closeRelay(relay);
             return;
         }
         AppSettings s = settings.get();
         showStreamLocal = stream.local();
         showStreamFile = stream.local() && showVideo.get() != null && showVideo.get().isLocalFile();
         showStream = stream;
-        showBrowserUa = browserUa;
-        showTotalBytes = stream.totalBytes();
-        showBuffer.start(stream.totalBytes());
+        closeRelay(showRelay);
+        showRelay = relay;
+        long total = relay != null ? relay.totalBytes() : stream.totalBytes();
+        showTotalBytes = total;
+        showBuffer.start(total);
         showBuffered.set(0);
         try {
             boolean sameMonitor = s.operatorScreen == s.showScreen;
@@ -978,12 +1195,15 @@ public final class PlaybackService {
                 showSession = newShowSession();
             }
             int volume = (int) Math.round(showVolume.get());
+            PlaybackSource source = relay != null
+                    ? PlaybackSource.online(relay.videoUrl(), relay.audioUrl(), total)
+                    : PlaybackSource.local(stream.localFile());
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": tentativa " + showAttempt
-                    + " (" + profileLabel(stream, browserUa) + ")"
+                    + " (" + profileLabel(stream, relay) + ")"
                     + (showStartMillis > 0
                     ? ", a partir de " + showStartMillis + " ms" + (showSeekStart ? " (modo seek)" : "") : ""));
             PlayerSession session = showSession;
-            boolean ok = session.play(stream, volume, browserUa, showStartMillis, showSeekStart);
+            boolean ok = session.play(source, volume, showStartMillis, showSeekStart);
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": VLC "
                     + (ok ? "aceitou o stream" : "recusou o stream"));
             if (!ok) {
@@ -991,7 +1211,7 @@ public final class PlaybackService {
                 return;
             }
             if (mirrorVisible) {
-                startMirror(stream, browserUa);
+                startMirror(stream);
             }
             armShowWatchdog(gen, showAttempt, session);
         } catch (RuntimeException e) {
@@ -1024,12 +1244,12 @@ public final class PlaybackService {
     }
 
     /**
-     * O show não conseguiu tocar o stream (play() recusou, erro do VLC ou falha
-     * ao resolver): descarta os players e tenta a próxima forma — URLs novas com
-     * User-Agent de navegador, depois formato compatível (MP4 H.264 único). Se o
-     * show ia começar num ponto adiantado (veio da prévia) e o {@code :start-time}
-     * não funcionou, repete a mesma tentativa em modo seek. Esgotadas as
-     * tentativas, mostra o erro — o app nunca baixa o vídeo sozinho.
+     * O show não conseguiu tocar o stream (play() recusou, erro do VLC, relay
+     * sem dados ou falha ao resolver): descarta players e relay e tenta a
+     * próxima forma — perfil padrão (DASH), depois formato compatível (MP4 H.264
+     * único). Se o show ia começar num ponto adiantado (veio da prévia) e o
+     * {@code :start-time} não funcionou, repete a mesma tentativa em modo seek.
+     * Esgotadas as tentativas, mostra o erro — o app nunca baixa o vídeo sozinho.
      */
     private void handleShowFailure(String message) {
         handleShowFailure(message, showAttempt + 1, true);
@@ -1124,13 +1344,13 @@ public final class PlaybackService {
                 && (downloadStore == null || !downloadStore.isDownloaded(video.id));
     }
 
-    private static String profileLabel(ResolvedStream stream, boolean browserUa) {
+    private static String profileLabel(ResolvedStream stream, RelaySession relay) {
         if (stream.local()) {
             return "arquivo local";
         }
-        String profile = browserUa ? "User-Agent de navegador" : "padrão";
-        String url = Diag.shortUrl(stream.mediaUrl());
-        return profile + (stream.audioUrl() != null && !stream.audioUrl().isBlank() ? ", vídeo+áudio (DASH) " : ", arquivo único ") + url;
+        String kind = stream.audioUrl() != null && !stream.audioUrl().isBlank() ? "vídeo+áudio (DASH)" : "arquivo único";
+        String origin = Diag.shortUrl(stream.mediaUrl());
+        return "relay local, " + kind + " ← " + origin + (relay == null ? "" : " [" + relay.describe() + "]");
     }
 
     /** Erro do yt-dlp por não existir formato com o seletor pedido. */
@@ -1175,6 +1395,11 @@ public final class PlaybackService {
             showLoading.set(false);
             dispose(mirrorSession);
             mirrorSession = null;
+            closeRelay(mirrorRelay);
+            mirrorRelay = null;
+            // O vídeo terminou: o relay do show já baixou tudo o que precisava.
+            closeRelay(showRelay);
+            showRelay = null;
             showStatus.set("Fim da sequência");
         }
     }
@@ -1285,7 +1510,7 @@ public final class PlaybackService {
         if (length > 0) {
             target = Math.min(target, length);
         }
-        long readNow = showSession.readBytes();
+        long readNow = showSeekBase(target);
         showSession.seek(target);
         if (mirrorSession != null) {
             mirrorSession.seek(target);
@@ -1293,6 +1518,15 @@ public final class PlaybackService {
         showBuffer.onSeek(target, readNow);
         showBuffered.set(Math.max(target, showBuffered.get()));
         showTime.set(target);
+    }
+
+    /** Base (em bytes) da barra de buffer do show depois de um seek. */
+    private long showSeekBase(long target) {
+        RelaySession relay = showRelay;
+        if (relay != null) {
+            return relay.offsetForTime(target, showLength.get());
+        }
+        return showSession == null ? -1 : showSession.readBytes();
     }
 
     public void showSetVolume(double volume) {
@@ -1337,6 +1571,8 @@ public final class PlaybackService {
         if (!visible) {
             dispose(mirrorSession);
             mirrorSession = null;
+            closeRelay(mirrorRelay);
+            mirrorRelay = null;
             return;
         }
         if (showActive.get() && showStream != null) {
@@ -1347,14 +1583,19 @@ public final class PlaybackService {
                 awaitReleases();
                 Platform.runLater(() -> {
                     if (mirrorVisible && showActive.get() && gen == showGen.get() && showStream != null) {
-                        startMirror(showStream, showBrowserUa);
+                        startMirror(showStream);
                     }
                 });
             });
         }
     }
 
-    private void startMirror(ResolvedStream stream, boolean browserUa) {
+    /**
+     * Abre o espelho da tela "Ao vivo". Ele tem o seu próprio player e o seu
+     * próprio relay (conexão separada, como antes): assim um seek no telão não
+     * mexe no que o operador está vendo e vice-versa.
+     */
+    private void startMirror(ResolvedStream stream) {
         if (!mirrorVisible) {
             return;
         }
@@ -1367,8 +1608,18 @@ public final class PlaybackService {
             // para o operador ver exatamente o mesmo quadro da tela do show.
             long at = Math.max(0, showTime.get());
             mirrorLastSeekAt = System.currentTimeMillis();
-            mirrorSession.play(stream, 0, browserUa, at);
-            Diag.log("play", "Espelho (tela Ao vivo): " + profileLabel(stream, browserUa) + " a partir de " + at + " ms");
+            PlaybackSource source;
+            RelaySession relay = null;
+            if (stream.local()) {
+                source = PlaybackSource.local(stream.localFile());
+            } else {
+                relay = relay().open(stream);
+                closeRelay(mirrorRelay);
+                mirrorRelay = relay;
+                source = PlaybackSource.online(relay.videoUrl(), relay.audioUrl(), relay.totalBytes());
+            }
+            mirrorSession.play(source, 0, at);
+            Diag.log("play", "Espelho (tela Ao vivo): " + profileLabel(stream, relay) + " a partir de " + at + " ms");
         } catch (RuntimeException ignored) {
             // o espelho é apenas uma conveniência visual; o show segue normalmente
         }
@@ -1437,6 +1688,12 @@ public final class PlaybackService {
         previewSession = null;
         showSession = null;
         mirrorSession = null;
+        closeRelay(previewRelay);
+        closeRelay(showRelay);
+        closeRelay(mirrorRelay);
+        previewRelay = null;
+        showRelay = null;
+        mirrorRelay = null;
         if (showWindow != null) {
             showWindow.close();
         }
@@ -1457,6 +1714,14 @@ public final class PlaybackService {
         }
         if (vlcEngine != null) {
             vlcEngine.close();
+        }
+        MediaRelay relay = mediaRelay;
+        mediaRelay = null;
+        if (relay != null) {
+            try {
+                relay.close();
+            } catch (RuntimeException ignored) {
+            }
         }
         executor.shutdownNow();
     }
