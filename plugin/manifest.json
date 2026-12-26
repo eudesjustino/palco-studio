@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Palco Studio — Fila do YouTube",
+  "short_name": "Palco Studio",
+  "version": "1.2.2",
+  "description": "Adicione o vídeo aberto no YouTube à fila do Palco Studio e veja ou remova os vídeos do YouTube que estão na fila.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Palco Studio — Fila do YouTube",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "permissions": ["storage", "tabs"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*", "https://music.youtube.com/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "add-to-palco": {
+      "suggested_key": { "default": "Alt+Shift+P" },
+      "description": "Adicionar o vídeo atual à fila do Palco Studio"
+    }
+  }
+}

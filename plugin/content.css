@@ -1,0 +1,88 @@
+/* Palco Studio — botão "Adicionar à fila" na página do YouTube */
+
+.palco-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 36px;
+    padding: 0 14px 0 10px;
+    margin-left: 8px;
+    border: none;
+    border-radius: 18px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #f1f1f1;
+    font-family: "Roboto", "Arial", sans-serif;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 36px;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    transition: background 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+}
+
+.palco-pill:hover {
+    background: rgba(255, 255, 255, 0.2);
+}
+
+.palco-pill:focus-visible {
+    outline: 2px solid #FF8B7E;
+    outline-offset: 2px;
+}
+
+.palco-pill svg {
+    flex: 0 0 auto;
+    display: block;
+}
+
+.palco-pill.palco-sending {
+    opacity: 0.7;
+    cursor: progress;
+}
+
+.palco-pill.palco-added {
+    background: rgba(91, 228, 155, 0.16);
+    color: #7de2a9;
+}
+
+.palco-pill.palco-added:hover {
+    background: rgba(91, 228, 155, 0.24);
+}
+
+.palco-pill.palco-error {
+    background: rgba(255, 90, 79, 0.18);
+    color: #ff9a8f;
+}
+
+/* Botão flutuante: Shorts e páginas com layout diferente do padrão */
+.palco-pill.palco-float {
+    position: fixed;
+    right: 24px;
+    bottom: 140px;
+    z-index: 2147483000;
+    height: 40px;
+    line-height: 40px;
+    padding: 0 16px 0 11px;
+    margin: 0;
+    border-radius: 20px;
+    background: #FF5A4F;
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 700;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.palco-pill.palco-float:hover {
+    background: #FF6F63;
+}
+
+.palco-pill.palco-float.palco-added {
+    background: rgba(20, 40, 30, 0.92);
+    color: #7de2a9;
+}
+
+.palco-pill.palco-float.palco-error {
+    background: rgba(60, 20, 18, 0.94);
+    color: #ff9a8f;
+}

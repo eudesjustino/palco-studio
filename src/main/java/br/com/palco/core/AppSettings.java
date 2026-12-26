@@ -1,0 +1,94 @@
+package br.com.palco.core;
+
+/**
+ * Configurações persistidas do Palco Studio.
+ * Os campos são públicos para simplificar a serialização com Jackson.
+ */
+public class AppSettings {
+    // Telas
+    public int operatorScreen = 0;
+    public int showScreen = 1;
+    public boolean operatorMaximized = true;
+
+    // Tela do show
+    public boolean showAlwaysOnTop = true;
+    public boolean showCloseAtQueueEnd = true;
+    public boolean showHideCursor = true;
+    public int showVolume = 80;
+    public boolean autoAdvance = false;
+
+    // Prévia do operador
+    public int previewVolume = 60;
+
+    // Reprodução / busca
+    public int maxHeight = 1080;
+    public int searchLimit = 20;
+
+    // Plugin do navegador (extensão do Chrome/Edge que adiciona vídeos do YouTube à fila)
+    public boolean pluginEnabled = true;
+    public int pluginPort = 47810;
+
+    // Dependências externas
+    public String ytDlpPath = "";
+    public String cookiesFile = "";
+    public String cookiesFromBrowser = "";
+    public String downloadDir = "";
+    /**
+     * Revisão do arquivo de configurações. Arquivos antigos (sem o campo, revisão 0)
+     * são migrados uma única vez em {@link #validate()}: o avanço automático passa a
+     * vir desativado. Arquivos já na revisão 2 mantêm a escolha do operador.
+     */
+    public int settingsRevision = 0;
+
+    public void validate() {
+        if (settingsRevision < 2) {
+            // Migração: quem já usava o app tinha o avanço automático ligado por padrão.
+            autoAdvance = false;
+            settingsRevision = 2;
+        }
+        operatorScreen = Math.max(0, operatorScreen);
+        showScreen = Math.max(0, showScreen);
+        showVolume = clamp(showVolume, 0, 100);
+        previewVolume = clamp(previewVolume, 0, 100);
+        searchLimit = clamp(searchLimit, 4, 50);
+        if (maxHeight != 720 && maxHeight != 1080 && maxHeight != 1440 && maxHeight != 2160) {
+            maxHeight = 1080;
+        }
+        ytDlpPath = safe(ytDlpPath);
+        cookiesFile = safe(cookiesFile);
+        cookiesFromBrowser = safe(cookiesFromBrowser);
+        downloadDir = safe(downloadDir);
+        pluginPort = clamp(pluginPort, 1024, 65535);
+    }
+
+    public AppSettings copy() {
+        AppSettings c = new AppSettings();
+        c.operatorScreen = operatorScreen;
+        c.showScreen = showScreen;
+        c.operatorMaximized = operatorMaximized;
+        c.showAlwaysOnTop = showAlwaysOnTop;
+        c.showCloseAtQueueEnd = showCloseAtQueueEnd;
+        c.showHideCursor = showHideCursor;
+        c.showVolume = showVolume;
+        c.autoAdvance = autoAdvance;
+        c.previewVolume = previewVolume;
+        c.maxHeight = maxHeight;
+        c.searchLimit = searchLimit;
+        c.pluginEnabled = pluginEnabled;
+        c.pluginPort = pluginPort;
+        c.ytDlpPath = ytDlpPath;
+        c.cookiesFile = cookiesFile;
+        c.cookiesFromBrowser = cookiesFromBrowser;
+        c.downloadDir = downloadDir;
+        c.settingsRevision = settingsRevision;
+        return c;
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static String safe(String value) {
+        return value == null ? "" : value.trim();
+    }
+}

@@ -1,0 +1,16 @@
+# Build
+target/
+
+# Pacotes gerados (distribuídos pela Release do GitHub)
+dist/
+
+# Modelos de embeddings antigos (recurso removido; 259 MB)
+models/
+
+# Binários do launcher (vão no pacote Windows da Release)
+packaging/launcher/*.exe
+packaging/launcher/*.o
+
+# Sistema
+*.DS_Store
+Thumbs.db

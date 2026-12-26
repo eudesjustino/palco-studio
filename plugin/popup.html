@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Palco Studio — Fila do YouTube</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="top">
+    <img class="logo" src="icons/icon48.png" alt="">
+    <div class="titles">
+      <div class="name">Palco Studio</div>
+      <div class="sub">Fila do YouTube</div>
+    </div>
+    <div id="status" class="status">
+      <span id="statusDot" class="dot"></span>
+      <span id="statusText">Conectando...</span>
+    </div>
+  </header>
+
+  <section id="current" class="card hidden" aria-live="polite">
+    <div class="card-label">Vídeo aberto no YouTube</div>
+    <div class="current-row">
+      <img id="currentThumb" class="thumb current-thumb" alt="">
+      <div class="current-info">
+        <div id="currentTitle" class="current-title"></div>
+        <div id="currentHint" class="muted small"></div>
+      </div>
+    </div>
+    <button id="addCurrent" class="btn primary" type="button">
+      <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><rect x="1" y="1" width="22" height="22" rx="6" fill="#ffffff" fill-opacity="0.22"></rect><path d="M10 7.6v8.8l7-4.4z" fill="#ffffff"></path></svg>
+      <span id="addCurrentText">Adicionar à fila do Palco</span>
+    </button>
+  </section>
+
+  <div class="section-head">
+    <div class="card-label">Vídeos do YouTube na fila <span id="count" class="count"></span></div>
+    <button id="refresh" class="icon-btn" type="button" title="Atualizar a fila">
+      <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"></path></svg>
+    </button>
+  </div>
+
+  <section id="offline" class="offline hidden" aria-live="polite">
+    <div class="offline-art" aria-hidden="true">
+      <svg width="56" height="56" viewBox="0 0 24 24"><circle cx="12" cy="12" r="12" fill="#ffffff" fill-opacity="0.06"></circle><path fill="#FF7A6E" d="M21 9.5c0-1.1-.9-2-2-2h-5V6h-2V4h-2v2H6.5c-1.1 0-2 .9-2 2v.4l8 3.1 8-2.9c.3.2.5.6.5 1zM11 12.7l-6.4-2.5-.1.3v6c0 1.1.9 2 2 2h10.9l-6.4-2.5v-3.3zm2 3.3l6.7 2.6c.7-.3 1.3-1 1.3-1.9v-6c0-.4-.1-.7-.3-1L13 16z"></path><path fill="#FF7A6E" d="M3.4 2.3 1.3 4.4l18.3 18.3 2.1-2.1L3.4 2.3z"></path></svg>
+    </div>
+    <div class="offline-title">Palco Studio está fora do ar</div>
+    <div class="offline-text">O plugin não conseguiu falar com o aplicativo neste computador. Ele pode estar fechado, ainda abrindo ou a conexão foi interrompida.</div>
+    <ol class="offline-steps">
+      <li>Abra o <b>Palco Studio</b> neste computador.</li>
+      <li>Espere a tela principal aparecer (leva alguns segundos).</li>
+      <li>Toque em <b>Tentar de novo</b> — o plugin também confere sozinho a cada 3 segundos.</li>
+    </ol>
+    <button id="retry" class="btn primary" type="button">Tentar de novo</button>
+    <div id="offlineProbe" class="offline-probe muted small hidden">Procurando o Palco Studio…</div>
+  </section>
+
+  <ul id="list" class="list"></ul>
+
+  <div id="empty" class="empty hidden">
+    <div>Nenhum vídeo do YouTube na fila.</div>
+    <div class="muted small">Abra um vídeo no YouTube e use o botão “Adicionar à fila do Palco”.</div>
+  </div>
+
+  <div id="message" class="message hidden" role="status"></div>
+
+  <footer class="foot">
+    Arquivos do computador não aparecem aqui — só os vídeos do YouTube.
+    Remover pelo plugin também apaga o arquivo baixado, igual à tela Fila.
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

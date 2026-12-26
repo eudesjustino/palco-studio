@@ -1,0 +1,240 @@
+package br.com.palco.ui;
+
+import br.com.palco.AppContext;
+import br.com.palco.domain.Video;
+import br.com.palco.util.Formatters;
+import javafx.application.Platform;
+import javafx.beans.binding.Bindings;
+import javafx.beans.property.LongProperty;
+import javafx.geometry.Insets;
+import javafx.geometry.Pos;
+import javafx.scene.control.Button;
+import javafx.scene.control.Label;
+import javafx.scene.control.ProgressIndicator;
+import javafx.scene.control.Slider;
+import javafx.scene.image.ImageView;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.StackPane;
+import javafx.scene.layout.VBox;
+
+import java.util.function.Consumer;
+
+/**
+ * Prévia do operador em modal suspenso: aberta pelos botões "Prévia" da busca
+ * e da fila, mostra o vídeo somente na tela do operador, com play/pause,
+ * parar, volume e barra de progresso arrastável para ir a qualquer ponto.
+ */
+public final class PreviewModal extends VBox {
+    private final AppContext ctx;
+    private final MainWindow host;
+
+    private final ImageView previewImage = new ImageView();
+    private final Label previewTitle = new Label();
+    private final Label previewMeta = new Label();
+    private final Label previewState = new Label();
+    private final Label previewTime = new Label("0:00");
+    private final Label previewLength = new Label("0:00");
+    private final SeekBar previewSeek = new SeekBar();
+    private final Slider previewVolume = new Slider(0, 100, 60);
+    private Button previewPlayButton;
+    private Button sendToShowButton;
+
+    public PreviewModal(AppContext ctx, MainWindow host) {
+        this.ctx = ctx;
+        this.host = host;
+        getStyleClass().add("dialog-root");
+        setSpacing(12);
+        setPrefWidth(800);
+        setMaxWidth(800);
+        setMaxHeight(javafx.scene.layout.Region.USE_PREF_SIZE);
+
+        // Cabeçalho
+        StackPane iconBox = new StackPane(Icons.icon("play", 18, "#FF8B7E"));
+        iconBox.getStyleClass().add("feature-icon");
+        iconBox.setMinSize(38, 38);
+        iconBox.setPrefSize(38, 38);
+        iconBox.setMaxSize(38, 38);
+        Label title = new Label("Prévia do operador");
+        title.getStyleClass().add("dialog-title");
+        Label subtitle = new Label("Confira o vídeo só na sua tela antes de enviá-lo ao telão. A tela do show não é afetada.");
+        subtitle.getStyleClass().add("dialog-subtitle");
+        subtitle.setWrapText(true);
+        VBox heading = new VBox(3, title, subtitle);
+        HBox.setHgrow(heading, Priority.ALWAYS);
+        Button close = Ui.iconButton("close", "Fechar prévia (Esc)", "btn", "btn-ghost", "btn-icon", "btn-tiny");
+        close.setOnAction(event -> host.hideModal());
+        HBox header = new HBox(10, iconBox, heading, close);
+        header.setAlignment(Pos.TOP_LEFT);
+
+        // Superfície de vídeo (o VLC desenha aqui)
+        StackPane surface = new StackPane();
+        surface.getStyleClass().add("video-surface");
+        surface.setMinHeight(400);
+        surface.setPrefHeight(400);
+        surface.setMaxHeight(400);
+        previewImage.setPreserveRatio(true);
+        previewImage.setSmooth(true);
+        previewImage.setManaged(false);
+        previewImage.fitWidthProperty().bind(surface.widthProperty());
+        previewImage.fitHeightProperty().bind(surface.heightProperty());
+
+        ProgressIndicator spinner = new ProgressIndicator();
+        spinner.setPrefSize(36, 36);
+        spinner.setMaxSize(36, 36);
+        spinner.getStyleClass().add("accent-spinner");
+        Label loadingLabel = new Label("Preparando vídeo...");
+        loadingLabel.getStyleClass().add("overlay-title");
+        loadingLabel.textProperty().bind(ctx.playback.previewStatusProperty());
+        VBox loadingOverlay = new VBox(9, spinner, loadingLabel);
+        loadingOverlay.setAlignment(Pos.CENTER);
+        loadingOverlay.getStyleClass().add("video-overlay");
+        loadingOverlay.visibleProperty().bind(ctx.playback.previewLoadingProperty());
+        loadingOverlay.managedProperty().bind(ctx.playback.previewLoadingProperty());
+
+        StackPane emptyIcon = new StackPane(Icons.icon("play", 26, "#FF7A6E"));
+        emptyIcon.getStyleClass().add("overlay-icon");
+        emptyIcon.setMinSize(58, 58);
+        emptyIcon.setPrefSize(58, 58);
+        emptyIcon.setMaxSize(58, 58);
+        Label emptyTitle = new Label("Nenhum vídeo na prévia");
+        emptyTitle.getStyleClass().add("overlay-title");
+        Label emptySubtitle = new Label("Escolha um vídeo na busca ou na fila e clique em Prévia.");
+        emptySubtitle.getStyleClass().add("overlay-subtitle");
+        emptySubtitle.setWrapText(true);
+        emptySubtitle.setMaxWidth(340);
+        emptySubtitle.setTextAlignment(javafx.scene.text.TextAlignment.CENTER);
+        VBox emptyOverlay = new VBox(8, emptyIcon, emptyTitle, emptySubtitle);
+        emptyOverlay.setAlignment(Pos.CENTER);
+        emptyOverlay.getStyleClass().add("video-overlay");
+        emptyOverlay.visibleProperty().bind(Bindings.createBooleanBinding(
+                () -> ctx.playback.previewVideoProperty().get() == null && !ctx.playback.previewLoadingProperty().get(),
+                ctx.playback.previewVideoProperty(), ctx.playback.previewLoadingProperty()));
+        emptyOverlay.managedProperty().bind(emptyOverlay.visibleProperty());
+
+        surface.getChildren().addAll(previewImage, emptyOverlay, loadingOverlay);
+
+        // Informações do vídeo
+        previewTitle.getStyleClass().add("now-title");
+        previewTitle.setWrapText(true);
+        previewTitle.textProperty().bind(Bindings.createStringBinding(() -> {
+            Video v = ctx.playback.previewVideoProperty().get();
+            return v == null ? "Nenhum vídeo selecionado" : v.displayTitle();
+        }, ctx.playback.previewVideoProperty(), ctx.playlist.items()));
+        previewMeta.getStyleClass().add("now-meta");
+        previewMeta.setWrapText(true);
+        previewMeta.textProperty().bind(Bindings.createStringBinding(() -> {
+            Video v = ctx.playback.previewVideoProperty().get();
+            if (v == null) {
+                return "A prévia toca somente na tela do operador";
+            }
+            String channel = v.channel == null || v.channel.isBlank() ? "YouTube" : v.channel;
+            String duration = v.durationLabel();
+            String base = channel + (duration.isBlank() ? "" : " · " + duration);
+            return v.hasCustomLabel() ? "Vídeo original: " + v.title + " · " + base : base;
+        }, ctx.playback.previewVideoProperty(), ctx.playlist.items()));
+
+        previewState.getStyleClass().add("state-label");
+        previewState.textProperty().bind(Bindings.createStringBinding(() -> {
+            if (ctx.playback.previewLoadingProperty().get()) {
+                return "Preparando...";
+            }
+            if (ctx.playback.previewPlayingProperty().get()) {
+                return "Tocando";
+            }
+            return ctx.playback.previewVideoProperty().get() == null ? "Parado" : "Pausado";
+        }, ctx.playback.previewLoadingProperty(), ctx.playback.previewPlayingProperty(), ctx.playback.previewVideoProperty()));
+
+        VBox infoRow = new VBox(4, previewTitle, previewMeta);
+
+        // Barra de progresso arrastável
+        HBox seekRow = buildSeekRow(previewTime, previewLength, previewSeek,
+                ms -> ctx.playback.seekPreview(ms), ctx.playback.previewLengthProperty(), ctx.playback.previewTimeProperty());
+
+        // Controles
+        previewPlayButton = Ui.iconButton("play", "Tocar / pausar prévia", "btn", "btn-primary", "btn-round", "btn-play-lg");
+        previewPlayButton.setOnAction(event -> ctx.playback.togglePreview());
+        previewPlayButton.disableProperty().bind(Bindings.createBooleanBinding(
+                () -> ctx.playback.previewLoadingProperty().get() || ctx.playback.previewVideoProperty().get() == null,
+                ctx.playback.previewLoadingProperty(), ctx.playback.previewVideoProperty()));
+        ctx.playback.previewPlayingProperty().addListener((obs, old, value) -> updatePreviewPlayIcon());
+        ctx.playback.previewLoadingProperty().addListener((obs, old, value) -> updatePreviewPlayIcon());
+
+        Button previewStop = Ui.iconButton("stop", "Parar prévia", "btn", "btn-ghost", "btn-icon", "btn-round");
+        previewStop.setOnAction(event -> ctx.playback.stopPreview());
+
+        previewVolume.setPrefWidth(130);
+        previewVolume.setMinWidth(80);
+        previewVolume.getStyleClass().add("volume-slider");
+        previewVolume.setValue(ctx.settings().previewVolume);
+        previewVolume.valueProperty().addListener((obs, old, value) -> ctx.playback.setPreviewVolume((int) Math.round(value.doubleValue())));
+        Ui.tooltip(previewVolume, "Volume da prévia");
+
+        sendToShowButton = Ui.button("Tocar no Show", "cast", "btn", "btn-soft", "btn-compact");
+        sendToShowButton.setOnAction(event -> {
+            Video v = ctx.playback.previewVideoProperty().get();
+            if (v != null) {
+                ctx.playback.playOnShow(v);
+                host.hideModal();
+            }
+        });
+        sendToShowButton.disableProperty().bind(ctx.playback.previewVideoProperty().isNull());
+        Ui.tooltip(sendToShowButton, "Enviar o vídeo da prévia para a tela do show");
+
+        HBox controls = new HBox(10, previewPlayButton, previewStop, Ui.hspacer(),
+                Icons.icon("volume", 17, Ui.MUTED), previewVolume, sendToShowButton);
+        controls.setAlignment(Pos.CENTER_LEFT);
+
+        getChildren().addAll(header, surface, infoRow, seekRow, controls);
+        updatePreviewPlayIcon();
+    }
+
+    /** Superfície onde o VLC desenha a prévia. */
+    public ImageView imageView() {
+        return previewImage;
+    }
+
+    /** Chamado quando o modal é fechado (pelo X, Esc ou clique fora). */
+    public void onClosed() {
+        ctx.playback.stopPreview();
+    }
+
+    private HBox buildSeekRow(Label timeLabel, Label lengthLabel, SeekBar bar, Consumer<Long> seek,
+                              LongProperty length, LongProperty time) {
+        timeLabel.getStyleClass().add("time-label");
+        lengthLabel.getStyleClass().add("time-label");
+        timeLabel.setMinWidth(36);
+        lengthLabel.setMinWidth(36);
+        lengthLabel.setAlignment(Pos.CENTER_RIGHT);
+        bar.lengthProperty().bind(length);
+        bar.timeProperty().bind(time);
+        bar.bufferedProperty().bind(ctx.playback.previewBufferedProperty());
+        bar.setOnSeek(seek);
+        timeLabel.textProperty().bind(Bindings.createStringBinding(
+                () -> Formatters.time(bar.displayedTimeProperty().get()), bar.displayedTimeProperty()));
+        lengthLabel.textProperty().bind(Bindings.createStringBinding(
+                () -> Formatters.time(length.get()), length));
+
+        HBox row = new HBox(10, timeLabel, bar, lengthLabel);
+        row.setAlignment(Pos.CENTER_LEFT);
+        HBox.setHgrow(bar, Priority.ALWAYS);
+        return row;
+    }
+
+    private void updatePreviewPlayIcon() {
+        if (previewPlayButton == null) {
+            return;
+        }
+        boolean playing = ctx.playback.previewPlayingProperty().get();
+        boolean loading = ctx.playback.previewLoadingProperty().get();
+        if (loading) {
+            ProgressIndicator spinner = new ProgressIndicator();
+            spinner.setPrefSize(18, 18);
+            spinner.setMaxSize(18, 18);
+            spinner.getStyleClass().add("button-spinner-light");
+            previewPlayButton.setGraphic(spinner);
+        } else {
+            previewPlayButton.setGraphic(Icons.icon(playing ? "pause" : "play", 21, "#FFFFFF"));
+        }
+    }
+}

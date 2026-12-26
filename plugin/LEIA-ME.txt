@@ -1,0 +1,54 @@
+PALCO STUDIO — PLUGIN DO NAVEGADOR (FILA DO YOUTUBE)  v1.2.2
+=============================================================
+
+Extensão para Chrome e Edge que permite, enquanto você navega no YouTube:
+  - adicionar o vídeo aberto à fila do Palco Studio com um clique;
+  - ver quais vídeos do YouTube estão na fila e remover itens pelo ícone do plugin.
+
+O Palco Studio precisa estar aberto neste computador (o plugin conversa com ele
+por um endereço local, 127.0.0.1 — nada sai para a internet).
+Arquivos do computador não aparecem no plugin; só os vídeos do YouTube.
+Remover pelo plugin também apaga o arquivo baixado, igual à tela Fila do app.
+
+
+COMO INSTALAR (Chrome)
+  1. Abra  chrome://extensions  e ligue o "Modo do desenvolvedor" (canto superior direito).
+  2. Clique em "Carregar sem compactação".
+  3. Escolha esta pasta "plugin".
+  4. Fixe o ícone do Palco Studio na barra do navegador (ícone de peça -> "Fixar").
+
+COMO INSTALAR (Edge)
+  1. Abra  edge://extensions  e ligue o "Modo do desenvolvedor" (menu lateral).
+  2. Clique em "Carregar sem compactação".
+  3. Escolha esta pasta "plugin".
+  4. Fixe o ícone do Palco Studio na barra do navegador.
+
+
+COMO USAR
+  - Abra um vídeo no YouTube: ao lado de curtir e compartilhar aparece o botão
+    "Adicionar à fila". Clique nele: o botão passa a mostrar "Na fila do Palco".
+    Nos Shorts o botão aparece flutuando no canto da página.
+  - Atalho de teclado: Alt+Shift+P adiciona o vídeo da aba atual.
+  - Clique no ícone do Palco Studio na barra do navegador para abrir o painel:
+      * em cima, o vídeo aberto na aba (com o botão de adicionar);
+      * abaixo, os vídeos do YouTube que estão na fila, na ordem;
+      * o botão de lixeira remove o item da fila (e apaga o arquivo baixado, se houver).
+  - O número no ícone do plugin é a quantidade de vídeos do YouTube na fila.
+
+
+SE O PAINEL DISSER "PALCO STUDIO ESTA FORA DO AR"
+  - O painel mostra uma tela explicando: o plugin nao conseguiu falar com o
+    aplicativo neste computador (ele pode estar fechado, ainda abrindo ou a
+    conexao foi interrompida).
+  - Abra o Palco Studio neste computador, espere a tela principal aparecer e
+    clique em "Tentar de novo". O plugin tambem confere sozinho a cada 2,5 s e,
+    quando o app responde, avisa "Palco Studio conectado - a fila esta atualizada".
+  - Se você desligou o servidor local em Administração -> Plugin do navegador,
+    ligue de novo e salve.
+
+
+PROBLEMAS COMUNS
+  - "Carregar sem compactação" não aparece: o "Modo do desenvolvedor" está desligado.
+  - O botão "Adicionar à fila" não aparece no YouTube: atualize a página do vídeo (F5).
+  - Outra coisa usa a porta 47810: o app escolhe a próxima porta livre sozinho e o
+    plugin a encontra automaticamente — não precisa configurar nada.

@@ -1,0 +1,1484 @@
+package br.com.palco.media;
+
+import br.com.palco.core.AppSettings;
+import br.com.palco.core.Diag;
+import br.com.palco.core.SettingsStore;
+import br.com.palco.domain.DownloadProgress;
+import br.com.palco.domain.Video;
+import br.com.palco.download.DownloadService;
+import br.com.palco.download.DownloadStore;
+import br.com.palco.playlist.PlaylistService;
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
+import javafx.application.Platform;
+import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.DoubleProperty;
+import javafx.beans.property.LongProperty;
+import javafx.beans.property.ObjectProperty;
+import javafx.beans.property.SimpleBooleanProperty;
+import javafx.beans.property.SimpleDoubleProperty;
+import javafx.beans.property.SimpleLongProperty;
+import javafx.beans.property.SimpleObjectProperty;
+import javafx.beans.property.SimpleStringProperty;
+import javafx.beans.property.StringProperty;
+import javafx.scene.image.ImageView;
+import javafx.util.Duration;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+
+/**
+ * Coordena os dois players (prévia do operador e tela do show), a fila e as
+ * regras de avanço automático. Toda a API pública deve ser chamada na thread
+ * JavaFX; callbacks do VLC são redirecionados com Platform.runLater.
+ */
+public final class PlaybackService {
+    /**
+     * Formas de tocar online, em ordem — a primeira que o VLC aceitar é a que
+     * toca: (0) perfil padrão com User-Agent de navegador (o YouTube recusa
+     * muitas URLs para o User-Agent do VLC); (1) perfil compatível (MP4 H.264
+     * único) com User-Agent de navegador. Se nenhuma começar a tocar em poucos
+     * segundos, o vídeo é baixado e toca do arquivo local.
+     */
+    private static final int MAX_ONLINE_ATTEMPTS = 2;
+    /** Intervalo entre as verificações do vigia de início (prévia e show). */
+    private static final long WATCH_POLL_MS = 400;
+    /**
+     * O VLC aceitou a URL mas não leu nenhum byte novo por este tempo: o stream
+     * travou. É curto de propósito — o operador não pode esperar dezenas de
+     * segundos por um vídeo que não vai abrir.
+     */
+    private static final long STALL_TIMEOUT_MS = 6_000;
+    /** Limite absoluto de espera pelo primeiro quadro, mesmo com leitura lenta. */
+    private static final long START_HARD_LIMIT_MS = 30_000;
+    /** Tempo de vídeo já andando que conta como "começou a tocar". */
+    private static final long STARTED_MS = 500;
+    /** Espera máxima pelas liberações de players em andamento antes de criar outro. */
+    private static final long RELEASE_WAIT_MS = 1_500;
+
+    private final StreamResolver resolver;
+    private final PlaylistService playlist;
+    private final DownloadService downloadService;
+    private final DownloadStore downloadStore;
+    private final SettingsStore settingsStore;
+    private final Supplier<AppSettings> settings;
+    private final Path appHome;
+    private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+
+    private final AtomicLong previewGen = new AtomicLong();
+    private final AtomicLong showGen = new AtomicLong();
+
+    private final ObjectProperty<Video> previewVideo = new SimpleObjectProperty<>();
+    private final BooleanProperty previewLoading = new SimpleBooleanProperty(false);
+    private final BooleanProperty previewPlaying = new SimpleBooleanProperty(false);
+    private final LongProperty previewTime = new SimpleLongProperty(0);
+    private final LongProperty previewLength = new SimpleLongProperty(0);
+    private final LongProperty previewBuffered = new SimpleLongProperty(0);
+    /** Texto do overlay de carregamento da prévia ("Preparando vídeo...", "Baixando... 45%"). */
+    private final StringProperty previewStatus = new SimpleStringProperty("Preparando vídeo...");
+
+    private final ObjectProperty<Video> showVideo = new SimpleObjectProperty<>();
+    private final BooleanProperty showActive = new SimpleBooleanProperty(false);
+    private final BooleanProperty showLoading = new SimpleBooleanProperty(false);
+    private final BooleanProperty showPlaying = new SimpleBooleanProperty(false);
+    private final LongProperty showTime = new SimpleLongProperty(0);
+    private final LongProperty showLength = new SimpleLongProperty(0);
+    private final LongProperty showBuffered = new SimpleLongProperty(0);
+    private final DoubleProperty showVolume = new SimpleDoubleProperty(80);
+    private final BooleanProperty showMuted = new SimpleBooleanProperty(false);
+    private final StringProperty showStatus = new SimpleStringProperty("Tela do show fechada");
+
+    private VlcEngine vlcEngine;
+    private ImageView previewImageView;
+    private ImageView showMirrorImageView;
+    private PlayerSession previewSession;
+    private PlayerSession showSession;
+    private PlayerSession mirrorSession;
+    private ShowWindow showWindow;
+    private volatile boolean vlcAvailable;
+    private String vlcError = "Player ainda não inicializado.";
+    private boolean showFinishedHandled;
+    /** Tentativa atual de reprodução da prévia e do show (ver MAX_ONLINE_ATTEMPTS). */
+    private int previewAttempt;
+    private int showAttempt;
+    /** Última tentativa cuja falha já foi tratada (o VLC repete eventos de erro). */
+    private int previewFailureAttempt = -1;
+    private int showFailureAttempt = -1;
+    private boolean showStreamLocal;
+    private boolean showStreamFile;
+    /** Stream do show em andamento (para (re)iniciar o espelho quando a tela "Ao vivo" abre). */
+    private ResolvedStream showStream;
+    private boolean showBrowserUa;
+    /** O espelho só toca quando a tela "Ao vivo" do operador está aberta. */
+    private boolean mirrorVisible;
+    private boolean attached;
+    private volatile long previewTotalBytes;
+    private volatile long showTotalBytes;
+    private final BufferTracker previewBuffer = new BufferTracker();
+    private final BufferTracker showBuffer = new BufferTracker();
+    /** Liberações de players (stop + release do VLC) ainda em andamento. */
+    private final List<Thread> pendingReleases = Collections.synchronizedList(new ArrayList<>());
+    /** Vigias de início da prévia e do show (rodam na thread da interface). */
+    private Timeline previewWatch;
+    private Timeline showWatch;
+    private long previewRequestedAt;
+    private long showRequestedAt;
+    private int previewLoggedAttempt = -1;
+    private int showLoggedAttempt = -1;
+
+    private Consumer<String> onError = message -> System.err.println("[Palco] " + message);
+    private Consumer<String> onInfo = message -> System.out.println("[Palco] " + message);
+
+    public PlaybackService(StreamResolver resolver, PlaylistService playlist,
+                           DownloadService downloadService, DownloadStore downloadStore,
+                           SettingsStore settingsStore, Supplier<AppSettings> settings, Path appHome) {
+        this.resolver = resolver;
+        this.playlist = playlist;
+        this.downloadService = downloadService;
+        this.downloadStore = downloadStore;
+        this.settingsStore = settingsStore;
+        this.settings = settings;
+        this.appHome = appHome;
+        AppSettings s = settings.get();
+        this.showVolume.set(s.showVolume);
+        this.showMuted.set(false);
+    }
+
+    public void setOnError(Consumer<String> onError) {
+        this.onError = onError == null ? message -> { } : onError;
+    }
+
+    public void setOnInfo(Consumer<String> onInfo) {
+        this.onInfo = onInfo == null ? message -> { } : onInfo;
+    }
+
+    /**
+     * Cria os players VLC sobre as superfícies JavaFX. Deve ser chamado uma vez,
+     * na thread JavaFX, depois que as ImageViews existirem.
+     */
+    public boolean attach(ImageView previewImageView, ImageView showMirrorImageView, ShowWindow window) {
+        if (attached) {
+            return vlcAvailable;
+        }
+        attached = true;
+        this.showWindow = window;
+        // Guardadas para as fábricas de player: cada reprodução cria um player
+        // novo sobre a mesma superfície JavaFX.
+        this.previewImageView = previewImageView;
+        this.showMirrorImageView = showMirrorImageView;
+        try {
+            vlcEngine = new VlcEngine(appHome);
+            if (!vlcEngine.available()) {
+                vlcAvailable = false;
+                vlcError = vlcEngine.error();
+                showStatus.set("VLC indisponível");
+                return false;
+            }
+            previewSession = newPreviewSession();
+            showSession = newShowSession();
+            mirrorSession = newMirrorSession();
+            vlcAvailable = true;
+            vlcError = "";
+            return true;
+        } catch (Throwable t) {
+            vlcAvailable = false;
+            vlcError = "Não foi possível inicializar o player: "
+                    + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
+            showStatus.set("Player indisponível");
+            return false;
+        }
+    }
+
+    /**
+     * Fábricas de player. Cada reprodução usa um player recém-criado e o anterior é
+     * descartado (stop + release): no Windows o VLC pode ficar num estado em que não
+     * volta a exibir vídeo depois de um término de sequência ou de um erro — a
+     * superfície de vídeo (Direct3D) não é reanexada —, então recriar o player a cada
+     * reprodução é o jeito confiável de garantir que o próximo vídeo sempre toque, na
+     * prévia e no show, seja da fila, da busca ou baixado.
+     */
+    /**
+     * Envolve um listener para que eventos de um player já substituído/liberado sejam
+     * ignorados (um evento atrasado do player antigo não pode mexer na prévia ou no
+     * show do player novo).
+     */
+    private static PlayerSession.Listener guarded(java.util.function.BooleanSupplier current,
+                                                  PlayerSession.Listener delegate) {
+        return new PlayerSession.Listener() {
+            @Override
+            public void onPlaying() {
+                if (current.getAsBoolean()) {
+                    delegate.onPlaying();
+                }
+            }
+
+            @Override
+            public void onPaused() {
+                if (current.getAsBoolean()) {
+                    delegate.onPaused();
+                }
+            }
+
+            @Override
+            public void onStopped() {
+                if (current.getAsBoolean()) {
+                    delegate.onStopped();
+                }
+            }
+
+            @Override
+            public void onFinished() {
+                if (current.getAsBoolean()) {
+                    delegate.onFinished();
+                }
+            }
+
+            @Override
+            public void onTime(long millis) {
+                if (current.getAsBoolean()) {
+                    delegate.onTime(millis);
+                }
+            }
+
+            @Override
+            public void onLength(long millis) {
+                if (current.getAsBoolean()) {
+                    delegate.onLength(millis);
+                }
+            }
+
+            @Override
+            public void onError() {
+                if (current.getAsBoolean()) {
+                    delegate.onError();
+                }
+            }
+
+            @Override
+            public void onBuffering(float percent) {
+                if (current.getAsBoolean()) {
+                    delegate.onBuffering(percent);
+                }
+            }
+        };
+    }
+
+    private PlayerSession newPreviewSession() {
+        PlayerSession[] self = new PlayerSession[1];
+        PlayerSession session = new PlayerSession(vlcEngine, previewImageView, "preview",
+                guarded(() -> self[0] == previewSession, new PlayerSession.Listener() {
+                @Override
+                public void onPlaying() {
+                    Platform.runLater(() -> {
+                        previewPlaying.set(true);
+                        previewLoading.set(false);
+                        logPreviewStarted();
+                    });
+                }
+
+                @Override
+                public void onPaused() {
+                    Platform.runLater(() -> previewPlaying.set(false));
+                }
+
+                @Override
+                public void onStopped() {
+                    Platform.runLater(() -> previewPlaying.set(false));
+                }
+
+                @Override
+                public void onFinished() {
+                    Platform.runLater(() -> previewPlaying.set(false));
+                }
+
+                @Override
+                public void onTime(long millis) {
+                    long read = previewSession == null ? -1 : previewSession.readBytes();
+                    Platform.runLater(() -> {
+                        previewTime.set(millis);
+                        previewBuffered.set(previewBuffer.update(millis, previewLength.get(), read));
+                    });
+                }
+
+                @Override
+                public void onLength(long millis) {
+                    Platform.runLater(() -> previewLength.set(millis));
+                }
+
+                @Override
+                public void onError() {
+                    Platform.runLater(PlaybackService.this::handlePreviewFailure);
+                }
+            }));
+        self[0] = session;
+        return session;
+    }
+
+    private PlayerSession newShowSession() {
+        PlayerSession[] self = new PlayerSession[1];
+        PlayerSession session = new PlayerSession(vlcEngine, showWindow.imageView(), "show",
+                guarded(() -> self[0] == showSession, new PlayerSession.Listener() {
+                @Override
+                public void onPlaying() {
+                    Platform.runLater(() -> {
+                        if (!showActive.get()) {
+                            return;
+                        }
+                        showPlaying.set(true);
+                        showLoading.set(false);
+                        showStatus.set(showStreamLocal
+                                ? (showStreamFile ? "Reproduzindo do arquivo do computador" : "Reproduzindo do arquivo baixado")
+                                : "Reproduzindo online");
+                        logShowStarted();
+                    });
+                }
+
+                @Override
+                public void onPaused() {
+                    Platform.runLater(() -> {
+                        showPlaying.set(false);
+                        if (showActive.get()) {
+                            showStatus.set("Pausado");
+                        }
+                    });
+                }
+
+                @Override
+                public void onStopped() {
+                    Platform.runLater(() -> {
+                        if (!showLoading.get()) {
+                            showPlaying.set(false);
+                        }
+                    });
+                }
+
+                @Override
+                public void onFinished() {
+                    Platform.runLater(PlaybackService.this::handleShowFinished);
+                }
+
+                @Override
+                public void onTime(long millis) {
+                    long read = showSession == null ? -1 : showSession.readBytes();
+                    Platform.runLater(() -> {
+                        showTime.set(millis);
+                        showBuffered.set(showBuffer.update(millis, showLength.get(), read));
+                    });
+                }
+
+                @Override
+                public void onLength(long millis) {
+                    Platform.runLater(() -> showLength.set(millis));
+                }
+
+                @Override
+                public void onError() {
+                    Platform.runLater(() -> handleShowFailure("Não foi possível reproduzir este vídeo. "
+                            + "Verifique a conexão ou tente baixá-lo."));
+                }
+
+                @Override
+                public void onBuffering(float percent) {
+                    if (percent < 100f) {
+                        Platform.runLater(() -> {
+                            if (showActive.get() && !showPlaying.get()) {
+                                showStatus.set("Carregando...");
+                            }
+                        });
+                    }
+                }
+            }));
+        self[0] = session;
+        session.setMute(showMuted.get());
+        return session;
+    }
+
+    private PlayerSession newMirrorSession() {
+        PlayerSession session = new PlayerSession(vlcEngine, showMirrorImageView, "mirror", true, new PlayerSession.Listener() {
+                @Override
+                public void onTime(long millis) {
+                    Platform.runLater(() -> syncMirror(millis));
+                }
+            });
+        session.setMute(true);
+        session.setVolume(0);
+        return session;
+    }
+
+    /**
+     * Descarta o player da prévia (se houver). O player novo só é criado na
+     * hora de tocar, depois que a liberação terminar (ver {@link #awaitReleases}).
+     */
+    private void resetPreviewSession() {
+        dispose(previewSession);
+        previewSession = null;
+    }
+
+    /** Descarta os players do show e do espelho; o próximo show cria players novos. */
+    private void resetShowSessions() {
+        releaseShowSessions();
+    }
+
+    /** Para e libera os players do show e do espelho (o próximo show recria). */
+    private void releaseShowSessions() {
+        dispose(showSession);
+        showSession = null;
+        dispose(mirrorSession);
+        mirrorSession = null;
+    }
+
+    /**
+     * Descarta um player. O stop/release do VLC esperam a thread de entrada
+     * encerrar e podem demorar vários segundos num stream de rede travado — por
+     * isso a liberação roda em segundo plano. Fazer isso na thread da interface
+     * era o que congelava o app ao trocar de vídeo, ao repetir uma tentativa e
+     * ao fechar a prévia ou o show.
+     */
+    private void dispose(PlayerSession session) {
+        if (session == null) {
+            return;
+        }
+        Thread thread = session.releaseAsync();
+        if (thread != null) {
+            pendingReleases.add(thread);
+        }
+    }
+
+    /**
+     * Espera (sempre fora da thread da interface) as liberações de players em
+     * andamento. O VLC não pode liberar um player e iniciar outro ao mesmo
+     * tempo: o player novo chega a receber o evento de "tocando", mas fica
+     * parado no 0:00 e, no Windows, sem áudio. Por isso um player novo só é
+     * criado depois que os anteriores terminarem de ser liberados.
+     */
+    private void awaitReleases() {
+        List<Thread> copy;
+        synchronized (pendingReleases) {
+            if (pendingReleases.isEmpty()) {
+                return;
+            }
+            copy = new ArrayList<>(pendingReleases);
+        }
+        long deadline = System.nanoTime() + RELEASE_WAIT_MS * 1_000_000L;
+        for (Thread thread : copy) {
+            long leftMs = (deadline - System.nanoTime()) / 1_000_000L;
+            if (leftMs <= 0) {
+                break;
+            }
+            try {
+                thread.join(leftMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        synchronized (pendingReleases) {
+            pendingReleases.removeIf(thread -> !thread.isAlive());
+            if (!pendingReleases.isEmpty()) {
+                Diag.log("play", "Liberação do player anterior ainda em andamento após " + RELEASE_WAIT_MS
+                        + " ms; o player novo vai tocar mesmo assim");
+            }
+        }
+    }
+
+    public boolean vlcAvailable() {
+        return vlcAvailable;
+    }
+
+    public String vlcError() {
+        return vlcError;
+    }
+
+    // ------------------------------------------------------------------ prévia
+
+    public void playPreview(Video video) {
+        if (video == null) {
+            return;
+        }
+        if (!ensureVlc()) {
+            return;
+        }
+        long gen = previewGen.incrementAndGet();
+        stopPreviewWatch();
+        previewRequestedAt = System.nanoTime();
+        previewLoggedAttempt = -1;
+        previewVideo.set(video);
+        previewLoading.set(true);
+        previewPlaying.set(false);
+        previewTime.set(0);
+        previewLength.set(0);
+        previewBuffered.set(0);
+        previewTotalBytes = 0;
+        previewAttempt = 0;
+        previewFailureAttempt = -1;
+        previewStatus.set("Preparando vídeo...");
+        Diag.log("play", "Prévia: " + video.id + " — " + video.displayTitle());
+        resetPreviewSession();
+        resolveAndPlayPreview(video, gen, 0);
+    }
+
+    /**
+     * Resolve o vídeo em segundo plano e manda a prévia tocar, com uma escada de
+     * tentativas quando o VLC recusa o stream:
+     * <ol>
+     *   <li>perfil padrão com User-Agent/Referer de navegador (o YouTube responde
+     *       403 ao User-Agent do VLC em muitas URLs);</li>
+     *   <li>formato compatível (MP4 H.264 progressivo) com User-Agent de navegador;</li>
+     *   <li>por fim, baixa o vídeo e toca do arquivo local.</li>
+     * </ol>
+     * O player só é criado depois que o anterior terminar de ser liberado. Se a
+     * resolução falhar, a prévia é limpa e o erro é mostrado (a tela nunca fica
+     * com o quadro do vídeo anterior).
+     */
+    private void resolveAndPlayPreview(Video video, long gen, int attempt) {
+        boolean browserUa = true;
+        boolean compatible = attempt >= 1;
+        executor.submit(() -> {
+            ResolvedStream stream;
+            try {
+                stream = compatible ? resolver.resolveCompatible(video) : resolver.resolve(video);
+            } catch (Exception e) {
+                Platform.runLater(() -> {
+                    if (gen != previewGen.get()) {
+                        return;
+                    }
+                    Diag.log("play", "Prévia " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + messageOf(e));
+                    if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
+                        // O seletor padrão não encontrou formato: vai direto ao compatível.
+                        resolveAndPlayPreview(video, gen, MAX_ONLINE_ATTEMPTS - 1);
+                        return;
+                    }
+                    // Limpa a superfície e o título: não deixa o quadro do vídeo
+                    // anterior aparecendo para o vídeo novo que falhou.
+                    stopPreview();
+                    resetPreviewSession();
+                    onError.accept(messageOf(e));
+                });
+                return;
+            }
+            awaitReleases();
+            Platform.runLater(() -> {
+                if (gen != previewGen.get()) {
+                    return;
+                }
+                if (previewSession == null) {
+                    previewSession = newPreviewSession();
+                }
+                previewAttempt = attempt;
+                previewFailureAttempt = -1;
+                previewTotalBytes = stream.totalBytes();
+                previewBuffer.start(stream.totalBytes());
+                Diag.log("play", "Prévia " + video.id + ": tentativa " + attempt + " (" + profileLabel(stream, browserUa) + ")");
+                PlayerSession session = previewSession;
+                boolean ok = session.play(stream, settings.get().previewVolume, browserUa);
+                Diag.log("play", "Prévia " + video.id + ": VLC " + (ok ? "aceitou o stream" : "recusou o stream"));
+                if (!ok) {
+                    handlePreviewFailure();
+                } else {
+                    armPreviewWatchdog(gen, attempt, session);
+                }
+            });
+        });
+    }
+
+    /**
+     * Vigia o início da prévia: o VLC pode aceitar a URL e ficar carregando
+     * para sempre (os vídeos que "travam"). Enquanto o vídeo não começa, confere
+     * a cada WATCH_POLL_MS se o VLC está lendo bytes; se ficar STALL_TIMEOUT_MS
+     * sem ler nada, considera falha e deixa a escada de tentativas agir. Um
+     * stream lento mas que está carregando não é interrompido.
+     */
+    private void armPreviewWatchdog(long gen, int attempt, PlayerSession session) {
+        stopPreviewWatch();
+        long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis()};
+        previewWatch = new Timeline(new KeyFrame(Duration.millis(WATCH_POLL_MS), e -> {
+            Video video = previewVideo.get();
+            if (gen != previewGen.get() || previewAttempt != attempt || video == null || previewSession != session) {
+                stopPreviewWatch();
+                return;
+            }
+            if (previewTime.get() >= STARTED_MS || session.isPlaying()) {
+                stopPreviewWatch();
+                return;
+            }
+            long now = System.currentTimeMillis();
+            long read = session.readBytes();
+            if (read > state[1]) {
+                state[1] = read;
+                state[0] = now;
+            }
+            if (now - state[0] >= STALL_TIMEOUT_MS || now - state[2] >= START_HARD_LIMIT_MS) {
+                Diag.log("play", "Prévia " + video.id + ": o vídeo não começou a tocar (sem leitura nova há "
+                        + (now - state[0]) / 1000 + " s, tentativa " + attempt + ")");
+                stopPreviewWatch();
+                handlePreviewFailure();
+            }
+        }));
+        previewWatch.setCycleCount(Timeline.INDEFINITE);
+        previewWatch.play();
+    }
+
+    private void stopPreviewWatch() {
+        if (previewWatch != null) {
+            previewWatch.stop();
+            previewWatch = null;
+        }
+    }
+
+    /** Mesmo vigia da prévia para a tela do show. */
+    private void armShowWatchdog(long gen, int attempt, PlayerSession session) {
+        stopShowWatch();
+        long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis()};
+        showWatch = new Timeline(new KeyFrame(Duration.millis(WATCH_POLL_MS), e -> {
+            Video video = showVideo.get();
+            if (gen != showGen.get() || showAttempt != attempt || video == null || !showActive.get() || showSession != session) {
+                stopShowWatch();
+                return;
+            }
+            if (showTime.get() >= STARTED_MS || session.isPlaying()) {
+                stopShowWatch();
+                return;
+            }
+            long now = System.currentTimeMillis();
+            long read = session.readBytes();
+            if (read > state[1]) {
+                state[1] = read;
+                state[0] = now;
+            }
+            if (now - state[0] >= STALL_TIMEOUT_MS || now - state[2] >= START_HARD_LIMIT_MS) {
+                Diag.log("play", "Show " + video.id + ": o vídeo não começou a tocar (sem leitura nova há "
+                        + (now - state[0]) / 1000 + " s, tentativa " + attempt + ")");
+                stopShowWatch();
+                handleShowFailure("O vídeo não começou a tocar a tempo.");
+            }
+        }));
+        showWatch.setCycleCount(Timeline.INDEFINITE);
+        showWatch.play();
+    }
+
+    private void stopShowWatch() {
+        if (showWatch != null) {
+            showWatch.stop();
+            showWatch = null;
+        }
+    }
+
+    private void logPreviewStarted() {
+        Video video = previewVideo.get();
+        if (video == null || previewLoggedAttempt == previewAttempt) {
+            return;
+        }
+        previewLoggedAttempt = previewAttempt;
+        Diag.log("play", "Prévia " + video.id + ": começou a tocar " + (System.nanoTime() - previewRequestedAt) / 1_000_000
+                + " ms após o pedido (tentativa " + previewAttempt + ")");
+    }
+
+    private void logShowStarted() {
+        Video video = showVideo.get();
+        if (video == null || showLoggedAttempt == showAttempt) {
+            return;
+        }
+        showLoggedAttempt = showAttempt;
+        Diag.log("play", "Show " + video.id + ": começou a tocar " + (System.nanoTime() - showRequestedAt) / 1_000_000
+                + " ms após o pedido (tentativa " + showAttempt + ")");
+    }
+
+    /**
+     * O VLC não tocou o stream (play() recusou ou veio evento de erro): descarta
+     * o player e o cache e tenta a próxima forma; esgotadas as tentativas,
+     * baixa o vídeo e toca do arquivo.
+     */
+    private void handlePreviewFailure() {
+        Video video = previewVideo.get();
+        if (video == null) {
+            return;
+        }
+        if (previewFailureAttempt == previewAttempt) {
+            return; // já tratado: o VLC pode emitir mais de um erro para a mesma tentativa
+        }
+        previewFailureAttempt = previewAttempt;
+        stopPreviewWatch();
+        Diag.log("play", "Prévia " + video.id + ": tentativa " + previewAttempt + " falhou");
+        resolver.invalidate(video.id);
+        // Player novo antes de tentar de novo: se o VLC ficou num estado ruim,
+        // o mesmo player continuaria recusando o vídeo. O player novo só é
+        // criado depois que este terminar de ser liberado.
+        resetPreviewSession();
+        if (!canRetryOnline(video)) {
+            handlePreviewError();
+            return;
+        }
+        if (previewAttempt + 1 < MAX_ONLINE_ATTEMPTS) {
+            previewLoading.set(true);
+            previewPlaying.set(false);
+            previewStatus.set("Tentando outro formato de vídeo...");
+            previewTime.set(0);
+            previewLength.set(0);
+            previewBuffered.set(0);
+            previewTotalBytes = 0;
+            previewBuffer.reset();
+            resolveAndPlayPreview(video, previewGen.get(), previewAttempt + 1);
+            return;
+        }
+        fallbackPreviewDownload(video, previewGen.get());
+    }
+
+    /**
+     * Último recurso da prévia: baixa o vídeo (pasta de downloads configurada) e
+     * toca do arquivo local. Enquanto baixa, a prévia continua "carregando"; ao
+     * terminar, o vídeo toca sozinho (o resolver passa a preferir o arquivo).
+     */
+    private void fallbackPreviewDownload(Video video, long gen) {
+        if (downloadService == null) {
+            handlePreviewError();
+            return;
+        }
+        previewLoading.set(true);
+        previewPlaying.set(false);
+        previewStatus.set("Baixando para tocar do arquivo...");
+        Diag.log("play", "Prévia " + video.id + ": baixando o vídeo para tocar do arquivo");
+        onInfo.accept("Não foi possível tocar online. Baixando o vídeo para tocar do arquivo...");
+        downloadService.download(video, progress -> Platform.runLater(() -> {
+            if (gen != previewGen.get()) {
+                return;
+            }
+            DownloadProgress.Stage stage = progress.stage();
+            if (stage == DownloadProgress.Stage.DONE) {
+                Diag.log("play", "Prévia " + video.id + ": download concluído");
+                if (downloadStore.isDownloaded(video.id)) {
+                    playPreview(video);
+                } else {
+                    handlePreviewError();
+                }
+            } else if (stage == DownloadProgress.Stage.ERROR || stage == DownloadProgress.Stage.CANCELLED) {
+                Diag.log("play", "Prévia " + video.id + ": download " + stage + " — " + progress.message());
+                handlePreviewError();
+            } else {
+                // PREPARING/DOWNLOADING/MERGING: segue carregando, mostrando o progresso
+                int pct = (int) Math.round(Math.max(0, Math.min(100, progress.percent())));
+                previewStatus.set("Baixando para tocar do arquivo... " + pct + "%");
+            }
+        }));
+    }
+
+    public void togglePreview() {
+        if (!ensureVlc()) {
+            return;
+        }
+        if (previewVideo.get() == null) {
+            onInfo.accept("Escolha um vídeo e clique em Prévia para tocar no operador.");
+            return;
+        }
+        if (previewLoading.get() || previewSession == null) {
+            return;
+        }
+        previewSession.togglePause();
+    }
+
+    public void seekPreview(long millis) {
+        if (vlcAvailable && previewSession != null && previewVideo.get() != null) {
+            long target = Math.max(0, millis);
+            long readNow = previewSession.readBytes();
+            previewSession.seek(target);
+            previewBuffer.onSeek(target, readNow);
+            previewBuffered.set(Math.max(target, previewBuffered.get()));
+            previewTime.set(target);
+        }
+    }
+
+    public void stopPreview() {
+        previewGen.incrementAndGet();
+        stopPreviewWatch();
+        if (previewSession != null) {
+            previewSession.stopAsync();
+        }
+        previewLoading.set(false);
+        previewPlaying.set(false);
+        previewVideo.set(null);
+        previewTime.set(0);
+        previewLength.set(0);
+        previewBuffered.set(0);
+        previewTotalBytes = 0;
+        previewBuffer.reset();
+    }
+
+    public void setPreviewVolume(int volume) {
+        if (previewSession != null) {
+            previewSession.setVolume(volume);
+        }
+    }
+
+    private void handlePreviewError() {
+        stopPreview();
+        // O player que falhou é descartado para o próximo vídeo começar limpo.
+        resetPreviewSession();
+        onError.accept("Não foi possível reproduzir a prévia. Verifique a conexão ou tente baixar o vídeo.");
+    }
+
+    // ------------------------------------------------------------- tela do show
+
+    public void playOnShow(Video video) {
+        if (video == null) {
+            return;
+        }
+        if (!ensureVlc()) {
+            return;
+        }
+        int index = playlist.playNow(video);
+        startShowAt(index);
+    }
+
+    public void playQueue() {
+        if (!ensureVlc()) {
+            return;
+        }
+        if (playlist.items().isEmpty()) {
+            onInfo.accept("A fila está vazia. Adicione vídeos pela busca ou toque em “Show” em um vídeo.");
+            return;
+        }
+        startShowAt(0);
+    }
+
+    public void startShowAt(int index) {
+        if (!ensureVlc()) {
+            return;
+        }
+        if (index < 0 || index >= playlist.items().size()) {
+            onInfo.accept("Não há vídeo nessa posição da fila.");
+            return;
+        }
+        Video video = playlist.items().get(index);
+        playlist.setCurrentIndex(index);
+        long gen = showGen.incrementAndGet();
+        stopShowWatch();
+        showRequestedAt = System.nanoTime();
+        showLoggedAttempt = -1;
+        showFinishedHandled = false;
+        showAttempt = 0;
+        showFailureAttempt = -1;
+        Diag.log("play", "Show: " + video.id + " — " + video.displayTitle());
+        showVideo.set(video);
+        showActive.set(true);
+        showLoading.set(true);
+        showPlaying.set(false);
+        showTime.set(0);
+        showLength.set(0);
+        showBuffered.set(0);
+        showTotalBytes = 0;
+        showBuffer.reset();
+        showStatus.set("Preparando transmissão...");
+
+        // Abre a tela do show já no clique: enquanto o link é resolvido, o
+        // telão entra em fullscreen e o vídeo começa assim que estiver pronto.
+        try {
+            AppSettings s = settings.get();
+            boolean sameMonitor = s.operatorScreen == s.showScreen;
+            showWindow.showOn(s.showScreen, s.showAlwaysOnTop && !sameMonitor, s.showHideCursor);
+        } catch (RuntimeException ignored) {
+            // a abertura é repetida em beginShowPlayback; erros reais aparecem lá
+        }
+
+        // Evita áudio duplicado quando a prévia estava tocando.
+        if (previewSession != null && previewSession.isPlaying()) {
+            previewSession.pause();
+        }
+        // Show e espelho recomeçam com players novos: o anterior (que acabou de
+        // terminar ou foi interrompido) é liberado antes, sem carregar estado sujo.
+        resetShowSessions();
+
+        // Já deixa o próximo vídeo da fila pronto enquanto o atual abre.
+        int nextIndex = index + 1;
+        if (nextIndex < playlist.items().size()) {
+            Video next = playlist.items().get(nextIndex);
+            executor.submit(() -> resolver.prefetch(next));
+        }
+
+        resolveShow(video, gen, 0);
+    }
+
+    /** Resolve o vídeo do show em segundo plano (tentativa 0 = padrão com UA de navegador, 1 = compatível). */
+    private void resolveShow(Video video, long gen, int attempt) {
+        boolean browserUa = true;
+        boolean compatible = attempt >= 1;
+        executor.submit(() -> {
+            ResolvedStream stream;
+            try {
+                stream = compatible ? resolver.resolveCompatible(video) : resolver.resolve(video);
+            } catch (Exception e) {
+                Platform.runLater(() -> {
+                    if (gen != showGen.get()) {
+                        return;
+                    }
+                    Diag.log("play", "Show " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + messageOf(e));
+                    if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
+                        handleShowFailure(messageOf(e), MAX_ONLINE_ATTEMPTS - 1);
+                        return;
+                    }
+                    handleShowFailure(messageOf(e));
+                });
+                return;
+            }
+            awaitReleases();
+            Platform.runLater(() -> {
+                if (gen != showGen.get()) {
+                    return;
+                }
+                beginShowPlayback(gen, stream, browserUa);
+            });
+        });
+    }
+
+    private void beginShowPlayback(long gen, ResolvedStream stream, boolean browserUa) {
+        if (gen != showGen.get()) {
+            return;
+        }
+        AppSettings s = settings.get();
+        showStreamLocal = stream.local();
+        showStreamFile = stream.local() && showVideo.get() != null && showVideo.get().isLocalFile();
+        showStream = stream;
+        showBrowserUa = browserUa;
+        showTotalBytes = stream.totalBytes();
+        showBuffer.start(stream.totalBytes());
+        showBuffered.set(0);
+        try {
+            boolean sameMonitor = s.operatorScreen == s.showScreen;
+            showWindow.showOn(s.showScreen, s.showAlwaysOnTop && !sameMonitor, s.showHideCursor);
+            if (showSession == null) {
+                showSession = newShowSession();
+            }
+            int volume = (int) Math.round(showVolume.get());
+            Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": tentativa " + showAttempt
+                    + " (" + profileLabel(stream, browserUa) + ")");
+            PlayerSession session = showSession;
+            boolean ok = session.play(stream, volume, browserUa);
+            Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": VLC "
+                    + (ok ? "aceitou o stream" : "recusou o stream"));
+            if (!ok) {
+                handleShowFailure("Não foi possível iniciar a reprodução na tela do show.");
+                return;
+            }
+            if (mirrorVisible) {
+                startMirror(stream, browserUa);
+            }
+            armShowWatchdog(gen, showAttempt, session);
+        } catch (RuntimeException e) {
+            failShow("Falha ao abrir a tela do show: " + e.getMessage());
+        }
+    }
+
+    private void failShow(String message) {
+        showGen.incrementAndGet();
+        stopShowWatch();
+        showAttempt = 0;
+        showFailureAttempt = -1;
+        showActive.set(false);
+        showLoading.set(false);
+        showPlaying.set(false);
+        showVideo.set(null);
+        showTime.set(0);
+        showLength.set(0);
+        showBuffered.set(0);
+        showTotalBytes = 0;
+        showBuffer.reset();
+        showStatus.set("Tela do show fechada");
+        showStream = null;
+        releaseShowSessions();
+        if (showWindow != null) {
+            showWindow.hide();
+        }
+        Diag.log("play", "Show encerrado com erro: " + message);
+        onError.accept(message);
+    }
+
+    /**
+     * O show não conseguiu tocar o stream (play() recusou, erro do VLC ou falha
+     * ao resolver): descarta os players e tenta a próxima forma — URLs novas com
+     * User-Agent de navegador, depois formato compatível (MP4 H.264 único) — e,
+     * esgotadas as tentativas, baixa o vídeo e toca do arquivo local.
+     */
+    private void handleShowFailure(String message) {
+        handleShowFailure(message, showAttempt + 1);
+    }
+
+    private void handleShowFailure(String message, int nextAttempt) {
+        if (!showActive.get()) {
+            return;
+        }
+        Video video = showVideo.get();
+        if (video == null) {
+            failShow(message);
+            return;
+        }
+        if (showFailureAttempt == showAttempt) {
+            return; // já tratado: o VLC pode emitir mais de um erro para a mesma tentativa
+        }
+        showFailureAttempt = showAttempt;
+        stopShowWatch();
+        Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + message);
+        if (nextAttempt < MAX_ONLINE_ATTEMPTS && canRetryOnline(video)) {
+            showAttempt = nextAttempt;
+            showFailureAttempt = -1;
+            resolver.invalidate(video.id);
+            long gen = showGen.incrementAndGet();
+            showLoading.set(true);
+            showPlaying.set(false);
+            showTime.set(0);
+            showLength.set(0);
+            showBuffered.set(0);
+            showTotalBytes = 0;
+            showBuffer.reset();
+            showStatus.set("Tentando outro formato de vídeo...");
+            resetShowSessions();
+            resolveShow(video, gen, nextAttempt);
+            return;
+        }
+        if (canRetryOnline(video)) {
+            fallbackShowDownload(video, message);
+            return;
+        }
+        failShow(message);
+    }
+
+    /**
+     * Último recurso do show: baixa o vídeo e o coloca no ar do arquivo local,
+     * mantendo a tela do show aberta (com o progresso no status).
+     */
+    private void fallbackShowDownload(Video video, String message) {
+        if (downloadService == null) {
+            failShow(message);
+            return;
+        }
+        long gen = showGen.get();
+        showLoading.set(true);
+        showPlaying.set(false);
+        Diag.log("play", "Show " + video.id + ": baixando o vídeo para tocar do arquivo");
+        showStatus.set("Não foi possível tocar online. Baixando o vídeo para tocar do arquivo...");
+        onInfo.accept("Não foi possível tocar online. Baixando o vídeo para tocar do arquivo...");
+        downloadService.download(video, progress -> Platform.runLater(() -> {
+            if (gen != showGen.get() || !showActive.get()) {
+                return;
+            }
+            DownloadProgress.Stage stage = progress.stage();
+            if (stage == DownloadProgress.Stage.DONE) {
+                Diag.log("play", "Show " + video.id + ": download concluído");
+                int at = playlist.indexOf(video.id);
+                if (at < 0) {
+                    failShow("O vídeo saiu da fila durante o download.");
+                } else {
+                    startShowAt(at);
+                }
+            } else if (stage == DownloadProgress.Stage.ERROR) {
+                Diag.log("play", "Show " + video.id + ": download falhou — " + progress.message());
+                failShow("Não foi possível tocar o vídeo online e o download falhou: " + progress.message());
+            } else if (stage == DownloadProgress.Stage.CANCELLED) {
+                failShow("Download cancelado — não foi possível tocar o vídeo.");
+            } else {
+                int pct = (int) Math.round(Math.max(0, Math.min(100, progress.percent())));
+                showStatus.set("Baixando para tocar do arquivo... " + pct + "%");
+            }
+        }));
+    }
+
+    /** Vídeo online que ainda não está baixado: vale tentar outra forma ou baixar como reserva. */
+    private boolean canRetryOnline(Video video) {
+        return video != null && !video.isLocalFile()
+                && (downloadStore == null || !downloadStore.isDownloaded(video.id));
+    }
+
+    private static String profileLabel(ResolvedStream stream, boolean browserUa) {
+        if (stream.local()) {
+            return "arquivo local";
+        }
+        String profile = browserUa ? "User-Agent de navegador" : "padrão";
+        String url = Diag.shortUrl(stream.mediaUrl());
+        return profile + (stream.audioUrl() != null && !stream.audioUrl().isBlank() ? ", vídeo+áudio (DASH) " : ", arquivo único ") + url;
+    }
+
+    /** Erro do yt-dlp por não existir formato com o seletor pedido. */
+    private static boolean isFormatError(Throwable e) {
+        String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.ROOT);
+        return msg.contains("requested format is not available") || msg.contains("no video formats found")
+                || msg.contains("formato");
+    }
+
+    private void handleShowFinished() {
+        if (!showActive.get() || showFinishedHandled) {
+            return;
+        }
+        showFinishedHandled = true;
+        AppSettings s = settings.get();
+        int index = playlist.currentIndex();
+        if (s.autoAdvance && index >= 0 && index + 1 < playlist.items().size()) {
+            startShowAt(index + 1);
+            return;
+        }
+        if (s.showCloseAtQueueEnd) {
+            showStop();
+            showStatus.set("Sequência concluída");
+        } else {
+            showPlaying.set(false);
+            showLoading.set(false);
+            dispose(mirrorSession);
+            mirrorSession = null;
+            showStatus.set("Fim da sequência");
+        }
+    }
+
+    public void showTogglePlay() {
+        if (!ensureVlc()) {
+            return;
+        }
+        if (!showActive.get()) {
+            int index = playlist.currentIndex();
+            if (index < 0 && !playlist.items().isEmpty()) {
+                index = 0;
+            }
+            if (index >= 0) {
+                startShowAt(index);
+            } else {
+                onInfo.accept("A fila está vazia. Adicione um vídeo para tocar na tela do show.");
+            }
+            return;
+        }
+        if (showLoading.get()) {
+            return;
+        }
+        if (showSession != null) {
+            showSession.togglePause();
+        }
+        if (mirrorSession != null) {
+            mirrorSession.togglePause();
+        }
+    }
+
+    public void showNext() {
+        if (!ensureVlc()) {
+            return;
+        }
+        if (playlist.items().isEmpty()) {
+            onInfo.accept("A fila está vazia.");
+            return;
+        }
+        if (!showActive.get()) {
+            startShowAt(Math.min(Math.max(0, playlist.currentIndex() + 1), playlist.items().size() - 1));
+            return;
+        }
+        int index = playlist.currentIndex();
+        if (index + 1 < playlist.items().size()) {
+            startShowAt(index + 1);
+        } else {
+            onInfo.accept("Este já é o último vídeo da fila.");
+        }
+    }
+
+    public void showPrevious() {
+        if (!ensureVlc()) {
+            return;
+        }
+        if (playlist.items().isEmpty()) {
+            onInfo.accept("A fila está vazia.");
+            return;
+        }
+        if (!showActive.get()) {
+            startShowAt(Math.max(0, playlist.currentIndex()));
+            return;
+        }
+        if (showSession != null && showSession.time() > 5000) {
+            showSeek(0);
+            return;
+        }
+        int index = playlist.currentIndex();
+        if (index > 0) {
+            startShowAt(index - 1);
+        } else {
+            showSeek(0);
+        }
+    }
+
+    public void showStop() {
+        showGen.incrementAndGet();
+        stopShowWatch();
+        showAttempt = 0;
+        showFailureAttempt = -1;
+        // Solta os players do show e do espelho antes de esconder a janela; o
+        // próximo show (fila, busca ou baixado) começa com players novos.
+        releaseShowSessions();
+        if (showWindow != null) {
+            showWindow.hide();
+        }
+        showActive.set(false);
+        showLoading.set(false);
+        showPlaying.set(false);
+        showVideo.set(null);
+        showTime.set(0);
+        showLength.set(0);
+        showBuffered.set(0);
+        showTotalBytes = 0;
+        showBuffer.reset();
+        showStatus.set("Tela do show fechada");
+        showStream = null;
+    }
+
+    public void showSeek(long millis) {
+        if (!vlcAvailable || !showActive.get() || showLoading.get() || showSession == null) {
+            return;
+        }
+        long length = showLength.get();
+        long target = Math.max(0, millis);
+        if (length > 0) {
+            target = Math.min(target, length);
+        }
+        long readNow = showSession.readBytes();
+        showSession.seek(target);
+        if (mirrorSession != null) {
+            mirrorSession.seek(target);
+        }
+        showBuffer.onSeek(target, readNow);
+        showBuffered.set(Math.max(target, showBuffered.get()));
+        showTime.set(target);
+    }
+
+    public void showSetVolume(double volume) {
+        double clamped = Math.max(0, Math.min(100, volume));
+        showVolume.set(clamped);
+        if (showSession != null) {
+            showSession.setVolume((int) Math.round(clamped));
+        }
+    }
+
+    public void showToggleMute() {
+        boolean muted = !showMuted.get();
+        showMuted.set(muted);
+        if (showSession != null) {
+            showSession.setMute(muted);
+        }
+    }
+
+    public void applySettings() {
+        AppSettings s = settings.get();
+        if (showWindow != null) {
+            showWindow.setAlwaysOnTop(s.showAlwaysOnTop);
+            showWindow.setHideCursor(s.showHideCursor);
+        }
+        if (!showActive.get()) {
+            showVolume.set(s.showVolume);
+        }
+    }
+
+    /**
+     * A tela "Ao vivo" é a única que mostra o espelho do show. Fora dela o
+     * espelho não toca: decodificar o mesmo vídeo duas vezes (show + espelho) e
+     * baixar dois streams pesava à toa na CPU, na rede e na memória — e
+     * ajudava o vídeo a "travar" em computadores mais simples.
+     */
+    public void setMirrorVisible(boolean visible) {
+        if (mirrorVisible == visible) {
+            return;
+        }
+        mirrorVisible = visible;
+        if (!visible) {
+            dispose(mirrorSession);
+            mirrorSession = null;
+            return;
+        }
+        if (showActive.get() && showStream != null) {
+            // O espelho é um player novo: espera as liberações em andamento fora
+            // da thread da interface antes de criá-lo.
+            long gen = showGen.get();
+            executor.submit(() -> {
+                awaitReleases();
+                Platform.runLater(() -> {
+                    if (mirrorVisible && showActive.get() && gen == showGen.get() && showStream != null) {
+                        startMirror(showStream, showBrowserUa);
+                    }
+                });
+            });
+        }
+    }
+
+    private void startMirror(ResolvedStream stream, boolean browserUa) {
+        if (!mirrorVisible) {
+            return;
+        }
+        try {
+            if (mirrorSession == null) {
+                mirrorSession = newMirrorSession();
+            }
+            mirrorSession.setMute(true);
+            mirrorSession.play(stream, 0, browserUa);
+            Diag.log("play", "Espelho (tela Ao vivo): " + profileLabel(stream, browserUa));
+        } catch (RuntimeException ignored) {
+            // o espelho é apenas uma conveniência visual; o show segue normalmente
+        }
+    }
+
+    private void stopMirror() {
+        if (mirrorSession != null) {
+            mirrorSession.stopAsync();
+        }
+    }
+
+    /** Mantém o espelho alinhado ao telão quando a diferença passa de 1,5 s. */
+    private void syncMirror(long mirrorTime) {
+        if (!showActive.get() || showLoading.get() || !showPlaying.get() || mirrorSession == null) {
+            return;
+        }
+        long target = showTime.get();
+        if (target > 1000 && Math.abs(mirrorTime - target) > 1500) {
+            mirrorSession.seek(target);
+        }
+    }
+
+    private boolean ensureVlc() {
+        if (vlcAvailable) {
+            return true;
+        }
+        onError.accept(vlcError == null || vlcError.isBlank()
+                ? "Player de vídeo indisponível. Instale o VLC 3.0 ou superior."
+                : vlcError);
+        return false;
+    }
+
+    private static String messageOf(Throwable e) {
+        String msg = e.getMessage();
+        if (msg == null || msg.isBlank()) {
+            return "Falha inesperada ao preparar o vídeo.";
+        }
+        return msg;
+    }
+
+    public void shutdown() {
+        previewGen.incrementAndGet();
+        showGen.incrementAndGet();
+        stopPreviewWatch();
+        stopShowWatch();
+        List<Thread> releases = new ArrayList<>();
+        addRelease(releases, previewSession);
+        addRelease(releases, showSession);
+        addRelease(releases, mirrorSession);
+        previewSession = null;
+        showSession = null;
+        mirrorSession = null;
+        if (showWindow != null) {
+            showWindow.close();
+        }
+        // A liberação dos players roda em segundo plano; espera no máximo 3 s
+        // (um stream de rede travado não pode impedir o app de fechar).
+        long deadline = System.nanoTime() + 3_000_000_000L;
+        for (Thread t : releases) {
+            long leftMs = (deadline - System.nanoTime()) / 1_000_000L;
+            if (leftMs <= 0) {
+                break;
+            }
+            try {
+                t.join(leftMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        if (vlcEngine != null) {
+            vlcEngine.close();
+        }
+        executor.shutdownNow();
+    }
+
+    private static void addRelease(List<Thread> list, PlayerSession session) {
+        if (session == null) {
+            return;
+        }
+        Thread t = session.releaseAsync();
+        if (t != null) {
+            list.add(t);
+        }
+    }
+
+    // ------------------------------------------------------------- propriedades
+
+    public ObjectProperty<Video> previewVideoProperty() {
+        return previewVideo;
+    }
+
+    public BooleanProperty previewLoadingProperty() {
+        return previewLoading;
+    }
+
+    /** Texto exibido no overlay de carregamento da prévia. */
+    public StringProperty previewStatusProperty() {
+        return previewStatus;
+    }
+
+    public BooleanProperty previewPlayingProperty() {
+        return previewPlaying;
+    }
+
+    public LongProperty previewTimeProperty() {
+        return previewTime;
+    }
+
+    /** Trecho já carregado do vídeo da prévia, em milissegundos. */
+    public LongProperty previewBufferedProperty() {
+        return previewBuffered;
+    }
+
+    /** Trecho já carregado do vídeo do show, em milissegundos. */
+    public LongProperty showBufferedProperty() {
+        return showBuffered;
+    }
+
+    public LongProperty previewLengthProperty() {
+        return previewLength;
+    }
+
+    public ObjectProperty<Video> showVideoProperty() {
+        return showVideo;
+    }
+
+    public BooleanProperty showActiveProperty() {
+        return showActive;
+    }
+
+    public BooleanProperty showLoadingProperty() {
+        return showLoading;
+    }
+
+    public BooleanProperty showPlayingProperty() {
+        return showPlaying;
+    }
+
+    public LongProperty showTimeProperty() {
+        return showTime;
+    }
+
+    public LongProperty showLengthProperty() {
+        return showLength;
+    }
+
+    public DoubleProperty showVolumeProperty() {
+        return showVolume;
+    }
+
+    public BooleanProperty showMutedProperty() {
+        return showMuted;
+    }
+
+    public StringProperty showStatusProperty() {
+        return showStatus;
+    }
+
+    public PlaylistService playlist() {
+        return playlist;
+    }
+
+    public SettingsStore settingsStore() {
+        return settingsStore;
+    }
+}
