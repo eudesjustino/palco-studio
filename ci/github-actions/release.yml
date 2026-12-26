@@ -132,7 +132,7 @@ jobs:
           set -euo pipefail
           cd "$(cygpath -u "$GITHUB_WORKSPACE")/packaging/launcher"
           windres icon.rc -o icon.o
-          gcc -O2 -s -mwindows -o "Palco Studio.exe" launcher.c icon.o
+          gcc -O2 -s -mwindows -municode -o "Palco Studio.exe" launcher.c icon.o
           ls -la "Palco Studio.exe"
           strings -el "Palco Studio.exe" | grep -q 'Xmx768m'
 
