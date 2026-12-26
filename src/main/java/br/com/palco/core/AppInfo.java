@@ -6,7 +6,7 @@ package br.com.palco.core;
  */
 public final class AppInfo {
     public static final String NAME = "Palco Studio";
-    public static final String VERSION = "1.2.2";
+    public static final String VERSION = "1.0.0";
     public static final String TAGLINE = "Vídeos para o telão da igreja";
     public static final String ORGANIZATION = "IASD - Igreja Adventista do Sétimo Dia";
     public static final String AUTHOR = "Eudes Justino";

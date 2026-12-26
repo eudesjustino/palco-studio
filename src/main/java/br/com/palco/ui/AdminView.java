@@ -284,7 +284,7 @@ public final class AdminView extends VBox {
                         + "(127.0.0.1), acessível só neste computador.");
 
         Label steps = new Label("""
-                1. Extraia a pasta “plugin” (ou o arquivo PalcoStudio-Plugin-1.2.2.zip) que vem junto com o Palco Studio.
+                1. Extraia a pasta “plugin” (ou o arquivo PalcoStudio-Plugin-1.0.0.zip) que vem junto com o Palco Studio.
                 2. No Chrome ou Edge, abra chrome://extensions (ou edge://extensions) e ligue o “Modo do desenvolvedor”.
                 3. Clique em “Carregar sem compactação” e escolha a pasta plugin.
                 4. Abra um vídeo no YouTube: o botão “Adicionar à fila do Palco” aparece ao lado de curtir e compartilhar.

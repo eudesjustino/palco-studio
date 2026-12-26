@@ -1,6 +1,6 @@
 # Palco Studio — Estado do projeto
 
-Última atualização: 2026-12-26 · Versão atual: **1.2.2**
+Última atualização: 2026-12-26 · Versão atual: **1.0.0**
 
 ## Objetivo
 
@@ -14,6 +14,8 @@ Aplicativo desktop Java 21 / JavaFX para operar vídeos do YouTube na sonoplasti
 - **Entrega**: pacote Windows 64 bits pronto para uso (JRE Temurin 21, JavaFX, VLC 3.0.21 portátil, yt-dlp.exe, launcher nativo) + pacote Linux + fontes.
 
 ## Histórico de versões
+
+> **Nota (26/12/2026):** a numeração pública foi consolidada na **versão 1.0.0** (primeira e atual). Os registros 1.1.x/1.2.x abaixo são o histórico interno de desenvolvimento que a compõe; o app, o `pom.xml`, o plugin e os pacotes passaram a se identificar como 1.0.0.
 
 ### v1.0.0 (entregue)
 - Busca no YouTube por yt-dlp com miniaturas, cache semântico (embeddings MiniLM/ONNX), duas telas, fila, download, Administração, preferências, pacote Windows.

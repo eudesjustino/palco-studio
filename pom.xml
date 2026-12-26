@@ -6,7 +6,7 @@
 
     <groupId>br.com.palco</groupId>
     <artifactId>palco-studio</artifactId>
-    <version>1.2.2</version>
+    <version>1.0.0</version>
     <name>Palco Studio</name>
     <description>Aplicativo desktop Java para operar vídeos do YouTube em duas telas com cache semântico.</description>
 

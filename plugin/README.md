@@ -3,7 +3,7 @@
 Extensão para **Chrome e Edge** (e outros navegadores Chromium, como Brave) que liga o
 YouTube ao Palco Studio. É um subprojeto deste repositório: fica em `plugin/`, não tem
 dependências externas nem etapa de compilação, e é distribuído junto com o aplicativo
-(`plugin/` ao lado do executável e `dist/plugin/PalcoStudio-Plugin-1.2.2.zip`).
+(`plugin/` ao lado do executável e `dist/plugin/PalcoStudio-Plugin-1.0.0.zip`).
 
 ## O que faz
 
@@ -30,7 +30,7 @@ monta a fila.
 
 ## Requisitos
 
-- Palco Studio **1.2.2 ou superior** aberto neste computador (o plugin precisa do app
+- Palco Studio **1.0.0** aberto neste computador (o plugin precisa do app
   rodando para conversar com ele).
 - Chrome 110+ ou Edge 110+ (Manifest V3).
 
@@ -38,7 +38,7 @@ monta a fila.
 
 1. Extraia o pacote do Palco Studio. A pasta `plugin` já vem ao lado do executável
    (no ZIP de código-fonte, ela fica na raiz do projeto). Também é possível usar o
-   arquivo `dist/plugin/PalcoStudio-Plugin-1.2.2.zip`: descompacte-o numa pasta sua.
+   arquivo `dist/plugin/PalcoStudio-Plugin-1.0.0.zip`: descompacte-o numa pasta sua.
 2. Abra `chrome://extensions` (ou `edge://extensions`) e ligue o **Modo do desenvolvedor**.
 3. Clique em **Carregar sem compactação** e escolha a pasta `plugin`.
 4. Fixe o ícone do Palco Studio na barra do navegador (ícone de peça → “Fixar”).
@@ -86,7 +86,7 @@ plugin/
 ```bash
 cd plugin
 npm run check     # node --check nos três scripts
-npm run build     # gera dist/plugin/PalcoStudio-Plugin-1.2.2.zip e atualiza dist/*/plugin/
+npm run build     # gera dist/plugin/PalcoStudio-Plugin-1.0.0.zip e atualiza dist/*/plugin/
 ```
 
 Testes feitos no sandbox com Chromium real (Playwright, extensão carregada com

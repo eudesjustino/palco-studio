@@ -1,4 +1,4 @@
-PALCO STUDIO — PLUGIN DO NAVEGADOR (FILA DO YOUTUBE)  v1.2.2
+PALCO STUDIO — PLUGIN DO NAVEGADOR (FILA DO YOUTUBE)  v1.0.0
 =============================================================
 
 Extensão para Chrome e Edge que permite, enquanto você navega no YouTube:

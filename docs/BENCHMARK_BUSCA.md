@@ -1,4 +1,4 @@
-# Benchmark da busca, da resolução e do carregamento (v1.2.0)
+# Benchmark da busca, da resolução e do carregamento
 
 ## Objetivo
 
@@ -84,7 +84,7 @@ Manter **yt-dlp** como provedor único de busca, resolução de stream e downloa
 - No sandbox, a prévia de `dQw4w9WgXcQ` tocou normalmente (resolução 3/3 em ~1,7 s); o aviso anti-bot apareceu apenas em vídeos de terceiros que o YouTube recusa para o IP do datacenter — não é bug do aplicativo.
 - Para reproduzir: `PALCO_YTDLP=<yt-dlp> ./scripts/benchmark_busca.sh 20` (defina `PALCO_YTDLP` se o yt-dlp não estiver no PATH).
 
-## v1.2.0 — metadados do plugin (oEmbed)
+## Metadados do plugin (oEmbed)
 
 O plugin precisa do título/canal do vídeo no momento em que o operador clica em "Adicionar à fila", sem esperar o yt-dlp (que leva ~1,3–1,5 s para iniciar). `YouTubeMetadata.quickFetch` consulta `https://www.youtube.com/oembed?url=...&format=json` por HTTP com timeout de 6 s e cai no fluxo normal (`quickFetchOrFallback`) se falhar.
 

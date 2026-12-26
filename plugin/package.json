@@ -1,6 +1,6 @@
 {
   "name": "palco-studio-plugin",
-  "version": "1.2.2",
+  "version": "1.0.0",
   "private": true,
   "description": "Extensão (Chrome/Edge) que adiciona vídeos do YouTube à fila do Palco Studio e mostra/remove os vídeos do YouTube na fila.",
   "scripts": {
