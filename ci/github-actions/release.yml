@@ -82,7 +82,7 @@ jobs:
           cache: maven
 
       - name: Compilar o aplicativo (JavaFX win)
-        run: mvn -B -ntp -DskipTests package -Pwindows-x86_64
+        run: mvn -B -ntp -DskipTests clean package -Pwindows-x86_64
 
       - name: Baixar JRE 21, VLC, yt-dlp e ffmpeg
         shell: pwsh
@@ -95,14 +95,16 @@ jobs:
 
           Write-Host '== JRE Temurin 21 (Windows x64)'
           Invoke-WebRequest -Uri $env:JRE_URL -OutFile "$tmp\jre.zip"
-          Expand-Archive "$tmp\jre.zip" "$tmp\jre" -Force
+          7z x "$tmp\jre.zip" "-o$tmp\jre" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'falha ao extrair o JRE' }
           $jre = Get-ChildItem "$tmp\jre" -Directory | Select-Object -First 1
           Copy-Item $jre.FullName "$stage\runtime" -Recurse
           Get-Content "$stage\runtime\release" | Select-String 'JAVA_RUNTIME_VERSION'
 
           Write-Host '== VLC portátil'
           Invoke-WebRequest -Uri "https://get.videolan.org/vlc/$env:VLC_VERSION/win64/vlc-$env:VLC_VERSION-win64.zip" -OutFile "$tmp\vlc.zip"
-          Expand-Archive "$tmp\vlc.zip" "$tmp\vlc" -Force
+          7z x "$tmp\vlc.zip" "-o$tmp\vlc" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'falha ao extrair o VLC' }
           $vlc = Get-ChildItem "$tmp\vlc" -Directory | Select-Object -First 1
           Copy-Item $vlc.FullName "$stage\vlc" -Recurse
           if (-not (Test-Path "$stage\vlc\libvlc.dll")) { throw 'libvlc.dll não encontrado no VLC extraído' }
@@ -112,8 +114,10 @@ jobs:
 
           Write-Host '== ffmpeg'
           Invoke-WebRequest -Uri $env:FFMPEG_WINDOWS -OutFile "$tmp\ffmpeg.zip"
-          Expand-Archive "$tmp\ffmpeg.zip" "$tmp\ffmpeg" -Force
+          7z x "$tmp\ffmpeg.zip" "-o$tmp\ffmpeg" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'falha ao extrair o ffmpeg' }
           $ff = Get-ChildItem "$tmp\ffmpeg" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ff) { throw 'ffmpeg.exe não encontrado no ZIP baixado' }
           Copy-Item $ff.FullName "$stage\bin\ffmpeg.exe"
 
       - uses: msys2/setup-msys2@v2
@@ -137,7 +141,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $stage = Join-Path $env:RUNNER_TEMP 'stage\PalcoStudio-Windows-x64'
-          Copy-Item target\palco-studio-*.jar "$stage\app\"
+          $jars = @(Get-ChildItem target\palco-studio-*.jar)
+          if ($jars.Count -ne 1) { throw "Esperava 1 jar em target\, achei $($jars.Count)" }
+          Copy-Item $jars[0].FullName "$stage\app\"
           Copy-Item target\lib\*.jar "$stage\app\lib\"
           Copy-Item 'packaging\windows\LEIA-ME-WINDOWS.txt' "$stage\"
           Copy-Item 'packaging\windows\Iniciar Palco Studio.bat' "$stage\"
@@ -149,7 +155,9 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Push-Location (Join-Path $env:RUNNER_TEMP 'stage')
           7z a -tzip -mx=5 "$env:GITHUB_WORKSPACE\dist\PalcoStudio-Windows-x64.zip" 'PalcoStudio-Windows-x64' | Select-Object -Last 6
+          $code = $LASTEXITCODE
           Pop-Location
+          if ($code -ne 0) { throw "7z falhou ao compactar (código $code)" }
           $zip = Get-Item dist\PalcoStudio-Windows-x64.zip
           Write-Host ("ZIP: {0} ({1:N0} bytes)" -f $zip.Name, $zip.Length)
 
@@ -177,13 +185,15 @@ jobs:
           cache: maven
 
       - name: Compilar o aplicativo (JavaFX linux)
-        run: mvn -B -ntp -DskipTests package -Plinux-x86_64
+        run: mvn -B -ntp -DskipTests clean package -Plinux-x86_64
 
       - name: Montar o pacote Linux
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/stage/PalcoStudio-Linux-x64"
           mkdir -p "$stage/app/lib" "$stage/bin" "$stage/plugin" dist
+          JARS="$(ls target/palco-studio-*.jar | wc -l)"
+          if [ "$JARS" != "1" ]; then echo "Esperava 1 jar em target/, achei $JARS:"; ls -la target/*.jar; exit 1; fi
           cp target/palco-studio-*.jar "$stage/app/"
           cp target/lib/*.jar "$stage/app/lib/"
           curl -fsSL --retry 3 -o "$stage/bin/yt-dlp" "$YTDLP_LINUX"
