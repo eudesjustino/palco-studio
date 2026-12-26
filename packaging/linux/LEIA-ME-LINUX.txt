@@ -1,0 +1,65 @@
+PALCO STUDIO 1.2.2 - LINUX x64 (pacote de teste local)
+=======================================================
+Requisitos: Java 21 no PATH (ou JAVA_HOME), VLC 3 instalado no sistema
+(libvlc + plugins) para reproducao de video, yt-dlp embutido em bin/yt-dlp.
+
+Executar:  ./iniciar-palco-studio.sh
+Opcoes:    PALCO_JAVA_OPTS="-Dpalco.dataDir=/tmp/palco-dados" ./iniciar-palco-studio.sh
+Dados:     ~/.palco-studio (settings.json, queue.json, downloads/, downloads.json, thumbnails/, logs/)
+
+Uso: igual ao LEIA-ME-WINDOWS.txt do pacote Windows (Buscar, Fila, Ao vivo,
+Administracao). A tela do show abre em fullscreen; em ambiente com um so monitor
+ela cobre a tela do operador (controle remoto pelo proprio operador).
+
+Nesta versao (1.2.2):
+- Corrigido: o app travava ao tocar a previa (e ao pausar, arrastar a barra ou
+  trocar de video) porque os comandos de controle do VLC rodavam na thread da
+  interface e ficavam esperando a thread de entrada do VLC. Agora vao para uma
+  fila propria de cada player, fora da interface.
+- O player novo so e criado depois que o anterior termina de ser liberado
+  (evita o player novo ficar em 0:00 / sem audio).
+- Mais rapido: 2 tentativas online (padrao com User-Agent de navegador, depois
+  MP4 H.264 compativel) e depois download; vigia de inicio de 6 s olhando os
+  bytes lidos; prefetch do 1o item da fila ao abrir e de cada linha ao passar
+  o mouse.
+- JVM com G1 e 768 MB de heap (-Xms128m -Xmx768m -XX:+UseG1GC ...).
+- Log de tempos ("comecou a tocar N ms apos o pedido") e vigia de interface
+  ("[ui] Interface travada ha N ms" com as pilhas JavaFX/QuantumRenderer).
+- Plugin 1.2.2 em dist/plugin/PalcoStudio-Plugin-1.2.2.zip (com a tela
+  "Palco Studio esta fora do ar" quando o app nao esta aberto).
+
+Da versao 1.2.1:
+- Corrigido: videos que davam "Nao foi possivel reproduzir a previa..." ou
+  "Nao foi possivel reproduzir este video..." agora tocam (inclusive os do
+  plugin). Quando o player recusa o link, o app tenta de novo com User-Agent de
+  navegador, depois em formato compativel (MP4 H.264 unico) e, por fim, baixa o
+  video e toca do arquivo local - na previa e no show.
+- Vigia de 25 s: video que fica em "Carregando..." para sempre conta como falha
+  e entra na mesma escada (troca de formato ou download).
+- No show, o download de reserva entra no ar sozinho ao terminar.
+- O app nao congela mais ao trocar de video, repetir tentativa ou fechar a
+  previa/o show (stop/release do VLC fora da thread da interface).
+- O espelho do show so toca com a tela "Ao vivo" aberta (menos CPU e rede).
+- Log de diagnostico em logs/palco.log (pasta de dados do app).
+- Plugin 1.2.1 (na 1.2.2: dist/plugin/PalcoStudio-Plugin-1.2.2.zip).
+
+Da versao 1.2.0:
+- Creditos: link no rodape da barra lateral abre a janela com IASD - Igreja
+  Adventista do Setimo Dia, Autor: Eudes Justino, e-mail eudesjustino@gmail.com.
+- A fila e salva em queue.json e volta ao reabrir o aplicativo (ordem, titulos
+  personalizados e etiqueta BAIXADO). Arquivos do computador que sumiram sao
+  descartados; a selecao do show nao e restaurada.
+- Plugin do navegador (Chrome/Edge) no subprojeto plugin/ (e no ZIP
+  dist/plugin/PalcoStudio-Plugin-1.2.2.zip): botao "Adicionar a fila" no YouTube,
+  painel com a fila so de videos do YouTube e remocao (apaga o baixado, como na
+  Fila). API local em http://127.0.0.1:47810 (Administracao > Plugin do navegador).
+  Instalacao: chrome://extensions > Modo do desenvolvedor > Carregar sem
+  compactacao > pasta plugin/. Detalhes em plugin/README.md.
+
+Da versao 1.1.3:
+- Tela de abertura (splash) enquanto o app carrega.
+- Corrigido: depois que o video terminava e a tela do show fechava, os videos
+  seguintes voltam a tocar (cada reproducao usa um player novo).
+- Abertura mais rapida e menos memoria (JVM com heap de 512 MB, SerialGC, C1;
+  Fila e Administracao criadas so quando abertas; miniaturas 480x270, 160 em memoria).
+- Baixar somente pela tela Fila (o botao de baixar saiu dos resultados da busca).

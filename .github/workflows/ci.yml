@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    name: Testes (Java 21)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Compilar e rodar os testes
+        run: mvn -B -ntp test
+
+      - name: Sintaxe do plugin
+        run: |
+          for f in plugin/background.js plugin/content.js plugin/popup.js; do
+            node --check "$f"
+          done
+          python3 -c "import json; m=json.load(open('plugin/manifest.json', encoding='utf-8')); assert m['manifest_version']==3; print('manifest OK:', m['name'], m['version'])"

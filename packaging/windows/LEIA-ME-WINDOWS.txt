@@ -1,0 +1,393 @@
+====================================================================
+ PALCO STUDIO 1.2.2 - WINDOWS 64 BITS - PACOTE PRONTO PARA USO
+====================================================================
+
+O que e
+-------
+Palco Studio opera videos do YouTube em duas telas: a tela do operador
+(onde voce pesquisa, monta a fila, baixa, testa a previa e comanda tudo)
+e a tela do show (video em tela cheia, sem nenhum botao ou cursor).
+Tudo ja vem embutido no pacote: Java 21, JavaFX, VLC 3.0.21, yt-dlp e ffmpeg.
+Nao e preciso instalar nada.
+
+Novidades da 1.2.2
+------------------
+- Corrigido: o aplicativo travava ao tocar a previa (e ao pausar, arrastar
+  a barra ou trocar de video). O VLC responde a esses comandos pela mesma
+  thread que carrega o video; enquanto ela estava ocupada, a tela inteira
+  ficava parada. Agora esses comandos rodam numa fila propria de cada
+  player, fora da interface: pausar, retomar e arrastar a barra respondem
+  na hora, mesmo com o video ainda carregando.
+- O player novo so e criado depois que o anterior termina de ser liberado
+  (antes, criar um player durante a liberacao do outro deixava o novo em
+  0:00 e, no Windows, sem audio).
+- Carrega mais rapido: duas tentativas online (perfil padrao com
+  User-Agent de navegador e, se falhar, um MP4 H.264 compativel) e depois
+  o download; o vigia de inicio caiu de 25 s para 6 s e olha os bytes
+  lidos (stream lento que esta carregando nao e interrompido); o primeiro
+  item da fila ja e resolvido ao abrir o app e cada linha ao passar o
+  mouse.
+- Menos pausas na interface: a JVM passou a usar G1 com 768 MB de heap
+  (antes SerialGC com 512 MB e compilacao reduzida).
+- Audio do show ao abrir a aba "Ao vivo": a aba e um espelho mudo do
+  talao (o som sai pelo player do show, para nao duplicar) e o som
+  continua ao clicar em "Tocar no show" na busca e abrir a aba.
+- Log com tempos ("comecou a tocar N ms apos o pedido") e vigia de
+  interface ("[ui] Interface travada ha N ms" com as pilhas das threads).
+- Plugin do navegador: se o Palco Studio nao estiver aberto, o painel
+  mostra a tela "Palco Studio esta fora do ar" com o que fazer, o botao
+  "Tentar de novo" e reconexao automatica a cada 2,5 s.
+
+Novidades da 1.2.1
+------------------
+- Corrigido: videos que davam "Nao foi possivel reproduzir a previa.
+  Verifique a conexao ou tente baixar o video." ou "Nao foi possivel
+  reproduzir este video..." agora tocam - inclusive os adicionados pelo
+  plugin do navegador. Quando o player recusa o link, o Palco tenta de
+  novo sozinho, nesta ordem: (1) links novos com User-Agent de navegador
+  (o YouTube recusa o User-Agent do VLC com 403 em muitas URLs);
+  (2) formato mais compativel (arquivo unico MP4 H.264 com audio);
+  (3) se nada tocar online, baixa o video e toca do arquivo local.
+  Vale para a previa e para a tela do show.
+- Videos que ficavam em "Carregando..." para sempre: se em 25 segundos o
+  video nao comeca a andar, o app troca de formato ou baixa o video.
+- No show, o download de reserva entra no ar sozinho: a tela fica em
+  "Baixando para tocar do arquivo... N%" e o video comeca ao terminar.
+- O aplicativo nao congela mais ao trocar de video, ao repetir uma
+  tentativa ou ao fechar a previa/o show (o VLC e parado fora da thread
+  da interface; antes o stop do VLC podia prender a tela por segundos).
+- Menos trabalho para o computador durante o show: o espelho da tela
+  "Ao vivo" (segundo player) so toca quando essa tela esta aberta.
+- Log de diagnostico da reproducao em logs\palco.log, dentro da pasta de
+  dados do app (C:\Users\<seu usuario>\.palco-studio\logs\palco.log):
+  mostra cada tentativa, se o VLC aceitou e o motivo de cada falha.
+
+Novidades da 1.2.0
+------------------
+- Creditos: no rodape da barra lateral (canto inferior esquerdo) ha o
+  link "Creditos". Ele abre uma janela com a igreja (IASD - Igreja
+  Adventista do Setimo Dia), o autor (Eudes Justino) e o e-mail
+  eudesjustino@gmail.com (clique no e-mail para copiar o endereco e
+  abrir o seu programa de e-mail) e a versao do aplicativo.
+- A fila nao se perde mais: se voce fechar o aplicativo e abrir de novo,
+  a fila volta na mesma ordem, com os titulos personalizados e a
+  etiqueta BAIXADO de quem ja foi baixado. Ela e salva a cada mudanca em
+  queue.json (na pasta de dados). Arquivos do computador que nao existem
+  mais sao descartados. A selecao do show nao e restaurada: voce escolhe
+  de onde comecar.
+- Plugin do navegador (Chrome/Edge), como subprojeto na pasta plugin\:
+  com o YouTube aberto, aparece o botao "Adicionar a fila" ao lado de
+  curtir/compartilhar. Um clique poe o video no fim da fila do Palco.
+  O icone do plugin mostra a quantidade de videos do YouTube na fila e
+  abre um painel com o video da aba atual e a lista da fila, com botao
+  de remover. Arquivos do computador NAO aparecem no plugin: so os
+  videos do YouTube. Atalho Alt+Shift+P adiciona o video da aba ativa.
+  O download continua sendo feito so na tela Fila do aplicativo.
+- Em Administracao ha o painel "Plugin do navegador": liga/desliga,
+  porta (padrao 47810), status, instrucoes e o botao "Abrir pasta do
+  plugin". O aplicativo precisa estar aberto para o plugin funcionar.
+
+Novidades da 1.1.3
+------------------
+- Corrigido: depois que o video tocava ate o fim e a tela do show
+  fechava, nada mais tocava (nem pela fila, nem pela pesquisa). O app
+  reaproveitava os mesmos players do VLC a sessao inteira e, no Windows,
+  o player podia ficar sem conseguir exibir video depois de encerrar o
+  show. Agora cada reproducao usa um player novo (previa, show e espelho)
+  e o anterior e liberado; se um video falhar, o player e descartado e a
+  previa tenta de novo com um player limpo.
+- Tela de abertura (splash screen): enquanto o app carrega aparece uma
+  janela escura com o icone, o nome, uma barra animada e a etapa atual
+  ("Carregando...", "Preparando a interface...", "Carregando o player de
+  video..."). A tela do operador so aparece quando esta pronta.
+- Abre mais rapido: a Fila e a Administracao so sao montadas quando voce
+  abre essas telas, e as tarefas de fundo (aquecer a busca, verificar o
+  yt-dlp, limpar sobras) comecam depois que a janela do operador aparece.
+- Consome menos memoria: a JVM do pacote usa heap de 512 MB (antes 1 GB),
+  coletor SerialGC e compilacao so em C1; as miniaturas ficam em 480x270
+  com no maximo 160 imagens em memoria (antes 400 em 640x360).
+- Baixar agora e so pela Fila: o botao de baixar saiu dos resultados da
+  busca. Adicione o video a Fila e use o botao de download do item (a
+  barra e a porcentagem aparecem ali). A busca ficou com Previa, Tocar no
+  show, + Fila e copiar link.
+
+Novidades da 1.1.2
+------------------
+- Download com porcentagem de verdade: a barra e o numero aparecem ao
+  lado do botao de baixar (antes ficava em "Preparando..." ate o fim).
+  Quando o arquivo e baixado em duas partes, a segunda aparece como
+  "audio 45%".
+- Video baixado agora tem audio: o pacote inclui o ffmpeg.exe (pasta
+  bin\) que o yt-dlp usa para juntar video e audio (ate 1080p). Sem o
+  ffmpeg, o app baixa um arquivo unico que ja tem audio (ate 720p).
+- A previa carrega sempre o video selecionado: a tela e limpa ao trocar
+  de video e, se a URL tiver expirado, o app tenta de novo sozinho.
+- A barra de progresso responde mais rapido ao clique (busca rapida do
+  VLC e buffer de rede menor), na previa e no "Ao vivo".
+- Botoes da fila mais separados (10 px entre eles, 36 px cada) e com
+  destaque ao passar o mouse, para nao clicar no botao errado.
+- Atualizar o yt-dlp pelo proprio app: em Administracao -> Busca e
+  dependencias a linha "Atualizar yt-dlp" mostra a versao em uso, consulta
+  no GitHub a ultima versao publicada e libera o botao "Atualizar yt-dlp"
+  quando ha uma mais nova (o arquivo baixado e testado antes de substituir
+  o atual; o app nunca rebaixa a versao). Se o YouTube mudar algo, e o
+  yt-dlp que se adapta - por isso vale manter essa ferramenta atualizada.
+- Nada de .m4a sobrando na pasta: ao terminar o download o Palco
+  confere a pasta e apaga qualquer sobra do mesmo video (o audio .m4a
+  baixado em separado, partes .fNNN.* e .part). Ao remover o item da
+  fila (ou limpar a fila) o .m4a tambem e apagado junto com o video, e
+  ao iniciar o app limpa sobras de downloads antigos.
+- Administracao -> Busca e dependencias agora esta agrupada por tipo:
+  Busca, yt-dlp (busca, resolucao e download), Cookies e verificacao do
+  YouTube, Downloads e Diagnostico.
+- Cookies do navegador padrao automaticamente: se o YouTube pedir
+  verificacao ("confirme que voce nao e um robo"), o Palco descobre o
+  navegador padrao do Windows (Chrome, Edge, Firefox, Brave, Opera,
+  Vivaldi ou Chromium) e repete a busca/resolucao/download com os cookies
+  dele, sem precisar configurar nada. Se voce ja preencheu "Cookies do
+  navegador" ou um cookies.txt na Administracao, essa configuracao vale.
+
+Novidades da 1.1.1
+------------------
+- Som do show corrigido: o video toca com audio (80% por padrao) e o
+  espelho do "Ao vivo" nao gera um segundo som.
+- Barra do "Ao vivo" igual a da previa: mostra o trecho carregado e
+  deixa avancar/voltar conforme o buffer, tambem depois de avancar.
+- Busca mais rapida: consulta direta ao YouTube (~0,6 s por pagina) e a
+  proxima pagina ja vem sendo carregada antes de voce chegar ao fim.
+- Previa na fila abre com um unico clique.
+- Botao de copiar link (icone de corrente) na busca e na fila.
+- Download mostra o progresso em porcentagem (barra + numero) no item da
+  fila; o botao vira X para cancelar. Ao remover o item (ou limpar a
+  fila) o arquivo baixado e apagado do computador. (Na 1.1.3 o download
+  passou a existir somente na tela Fila.)
+- "Encerrar show" agora e um botao com X (nao parece mais uma caixa de
+  selecao).
+- "Avancar automaticamente" vem desativado por padrao na Administracao.
+- Miniaturas em cache sao limpas sozinhas: com mais de 14 dias sem uso,
+  ou quando o cache passa de 800 imagens / 60 MB (as mais antigas saem).
+  A miniatura so e baixada quando o video aparece na busca ou na fila e
+  ainda nao existe em cache.
+
+Novidades da 1.1.0
+------------------
+- Busca igual a do YouTube: lista com miniaturas que carrega mais videos
+  sozinha conforme voce rola a pagina (scroll infinito).
+- Videos abrem mais rapido (pre-resolucao, abertura imediata do telao e
+  proximo item da fila ja preparado).
+- Cache semantico/embeddings removido: pacote ~130 MB menor.
+- Nova tela "Ao vivo": mostra o mesmo video que esta no telao e concentra
+  os controles (pausar, continuar, anterior, proximo, barra, volume,
+  encerrar show). Sem nada no ar, mostra apenas a mensagem.
+- Previa em modal flutuante, com play/pause e barra de progresso que
+  voce arrasta ate onde o video ja foi carregado.
+- Adicionar a fila por link do YouTube (com miniatura) OU escolhendo um
+  arquivo de video do computador; em ambos os casos da para dar um titulo
+  personalizado ao item (ex.: "Louvor especial: Adriana, Provia e Verde").
+- Pasta de downloads configuravel, com uma subpasta por dia (os videos
+  baixados no mesmo dia ficam juntos).
+
+Requisitos
+----------
+- Windows 10 ou 11, 64 bits.
+- Internet para pesquisar e para tocar videos online (videos baixados e
+  arquivos do computador tocam sem internet).
+- Cerca de 1,2 GB livres em disco depois de extrair o ZIP.
+- Para usar duas telas: dois monitores conectados e o Windows configurado
+  em "Estender estas telas" (Tecla Windows + P).
+
+Como abrir
+----------
+1. Extraia TODO o conteudo do ZIP para uma pasta (por exemplo
+   C:\PalcoStudio). Nao execute nada de dentro do ZIP.
+2. Se o Windows bloquear os arquivos (SmartScreen ou Controle de
+   Aplicativo Inteligente / Smart App Control), antes de abrir:
+   - clique com o botao direito no ZIP > Propriedades > Desbloquear >
+     OK, e extraia de novo; ou
+   - no PowerShell, dentro da pasta extraida:
+     Get-ChildItem -Recurse | Unblock-File
+   O aviso do Smart App Control aparece porque o programa nao tem
+   assinatura digital paga; para remove-lo de vez, desative o Controle
+   de aplicativo inteligente em Seguranca do Windows > Controle de
+   aplicativo e navegador > Configuracoes do Controle de aplicativo
+   inteligente > Desativado (essa alteracao nao pode ser desfeita sem
+   reinstalar o Windows).
+3. De dois cliques em "Palco Studio.exe".
+   Alternativa: "Iniciar Palco Studio.bat" (mostra uma janela preta que
+   pode ser fechada; util para ver mensagens de erro).
+4. Primeiro aparece a tela de abertura (splash) enquanto o app carrega;
+   em seguida a tela do operador abre maximizada. A tela do show so abre
+   quando voce toca um video (botao Show, "Tocar no Show" ou "Tocar
+   sequencia").
+5. Se o Windows SmartScreen avisar que o aplicativo nao e reconhecido:
+   clique em "Mais informacoes" e depois em "Executar assim mesmo".
+
+Primeiros passos
+----------------
+- Buscar: digite o termo e tecle Enter. Os resultados aparecem como no
+  YouTube (miniatura, titulo, canal, visualizacoes e duracao) e a lista
+  carrega mais videos quando voce chega perto do fim (scroll infinito).
+  Em cada linha:
+    Previa        -> abre o video num modal flutuante so na sua tela
+    Tocar no show -> manda para a tela do show (fullscreen)
+    + Fila        -> adiciona a fila de reproducao
+    (corrente)    -> copia o link do video
+- Fila: adicionar video (por link do YouTube ou arquivo do computador),
+  reordenar, remover, limpar, editar o titulo de cada item, dar previa,
+  BAIXAR (botao de download do item, com barra e porcentagem; e aqui,
+  na Fila, que o download e feito), e "Tocar sequencia" (toca a fila na
+  tela do show).
+- Ao vivo: mostra o que esta sendo reproduzido na tela do show (o mesmo
+  video, com titulo e posicao na fila) e os controles: pausar/continuar,
+  anterior, proximo, barra de progresso (arraste ate onde ja carregou),
+  volume e "Encerrar show". Abaixo aparece "A seguir na fila".
+- Administracao: escolha em qual monitor cada tela abre, se a tela do
+  show fica sempre no topo, avanco automatico, fechar ao terminar a fila,
+  qualidade maxima, volume, resultados por pagina da busca, plugin do
+  navegador, yt-dlp, cookies e pasta de downloads. Clique em "Salvar
+  configuracoes".
+- Creditos: link no rodape da barra lateral abre a janela com IASD -
+  Igreja Adventista do Setimo Dia, Autor: Eudes Justino, e-mail
+  eudesjustino@gmail.com e a versao do aplicativo.
+
+Previa (modal flutuante)
+------------------------
+Clique em "Previa" na busca ou o botao de play na fila. O video toca num
+modal sobre a tela do operador, com:
+  - botao grande de play/pause e botao de parar;
+  - barra de progresso: o trecho colorido e o que ja tocou, o trecho
+    claro e o que ja foi carregado; arraste o circulo ate o ponto que
+    quiser (somente dentro do trecho carregado);
+  - volume da previa e botao "Tocar no Show" (envia o video ao telao e
+    fecha a previa).
+Fechar o modal (X, tecla Esc ou clique fora) para a previa. A tela do
+show nao e afetada.
+
+Adicionar a fila por link ou arquivo do computador
+--------------------------------------------------
+Na Fila, clique em "Adicionar video":
+- Cole um link do YouTube (youtube.com/watch?v=..., youtu.be/..., shorts,
+  live, embed ou o proprio ID). A miniatura, o canal e a duracao vem
+  automaticamente.
+- Ou clique em "Escolher arquivo do computador" e selecione um video
+  (mp4, mkv, mov, webm, avi...). Ele toca direto do disco.
+- Campo "Titulo do item na fila (opcional)": o nome que o operador quer
+  anunciar (ex.: "Louvor especial: Adriana, Provia e Verde"). O nome
+  original continua visivel abaixo do item. O lapis em cada linha da
+  fila permite alterar ou apagar esse titulo depois.
+
+Plugin do navegador (Chrome/Edge)
+----------------------------------
+Com o Palco Studio aberto, voce pode mandar para a fila o video que esta
+vendo no YouTube, sem sair do navegador. O plugin e o subprojeto da
+pasta plugin\ (ao lado do executavel) e funciona no Chrome e no Edge.
+
+Como instalar (uma vez so):
+  1. Abra chrome://extensions (ou edge://extensions).
+  2. Ligue "Modo do desenvolvedor" (canto superior direito).
+  3. Clique em "Carregar sem compactacao" e escolha a pasta plugin\
+     que esta dentro da pasta do Palco Studio.
+  4. O icone "Palco Studio - Fila do YouTube" aparece na barra do
+     navegador (clique no icone de peca para fixa-lo).
+  Em Administracao > Plugin do navegador ha o botao "Abrir pasta do
+  plugin" e as mesmas instrucoes.
+
+Como usar:
+  - No YouTube, abaixo do titulo do video, clique em "Adicionar a fila"
+    (ao lado de curtir/compartilhar). O botao muda para "Na fila do
+    Palco" quando o video ja esta na fila. Nos Shorts o botao flutua
+    sobre o video. Atalho: Alt+Shift+P na aba do video.
+  - Clique no icone do plugin: aparece o video da aba atual (com botao
+    para adicionar) e a lista dos videos do YouTube que estao na fila,
+    com a lixeira para remover.
+  - A lista do plugin mostra SO os videos do YouTube. Itens que sao
+    arquivos do computador nao aparecem ali (continuam na Fila do app).
+  - Remover pelo plugin e igual a remover na Fila: o item sai da fila e,
+    se estava baixado, o arquivo baixado e apagado do computador.
+  - Se o painel disser "Palco fechado", abra o Palco Studio e clique em
+    "Tentar de novo". O plugin procura o aplicativo sozinho nas portas
+    47810 a 47819 (a porta padrao pode ser trocada em Administracao).
+
+Online x baixado
+----------------
+Por padrao o video e executado online. Se o video ja foi baixado, o
+Palco Studio usa o arquivo local automaticamente (aparece a etiqueta
+BAIXADO e o aviso "Reproduzindo do arquivo baixado"). Arquivos do
+computador aparecem com a etiqueta ARQUIVO DO COMPUTADOR.
+
+Pasta de downloads
+------------------
+Em Administracao > Pasta de downloads voce escolhe onde os videos serao
+salvos ("Escolher pasta") ou abre a pasta no explorador ("Abrir pasta").
+Dentro da pasta escolhida o Palco Studio cria uma pasta com a data do
+dia (ex.: 2026-12-25): os videos baixados no mesmo dia ficam juntos.
+
+Onde ficam seus dados
+---------------------
+%USERPROFILE%\.palco-studio\
+  settings.json      preferencias
+  queue.json         a fila salva (volta ao reabrir o aplicativo)
+  downloads\         videos baixados (um subpasta por dia)
+  downloads.json     indice dos downloads
+  thumbnails\        miniaturas em cache (limpas automaticamente)
+  tmp\ e logs\       arquivos temporarios e registro de erros
+Para comecar do zero, feche o aplicativo e apague essa pasta.
+
+Estrutura do pacote
+-------------------
+  Palco Studio.exe           iniciador nativo (sem janela preta)
+  Iniciar Palco Studio.bat   iniciador alternativo via javaw
+  app\                       aplicacao e bibliotecas Java
+  plugin\                    plugin do navegador (Chrome/Edge) - carregar sem compactacao
+  runtime\                   Java 21 (Eclipse Temurin JRE, x64)
+  vlc\                       VLC 3.0.21 portatil (reproducao e streaming)
+  bin\yt-dlp.exe             yt-dlp (pesquisa, resolucao de stream, download)
+  licencas\                  avisos de licenca de terceiros
+  LEIA-ME-WINDOWS.txt        este arquivo
+
+Problemas comuns
+----------------
+- "Nao foi possivel tocar este video" ou yt-dlp pedindo confirmacao de
+  que voce nao e um robo: o YouTube mudou algo ou bloqueou seu IP.
+  Atualize o yt-dlp baixando a versao mais recente em
+  https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+  e substitua bin\yt-dlp.exe. Se persistir, em Administracao configure
+  "Cookies do navegador" (ex.: chrome, edge, firefox) ou um arquivo
+  cookies.txt exportado do seu navegador. Alguns videos especificos
+  podem recusar a reproducao online: baixe o video ou use um arquivo do
+  computador.
+- Videos online nao iniciam, mas o audio do sistema esta mudo ou o
+  volume da tela do show esta em 0: ajuste o volume na tela Ao vivo.
+- A tela do show abriu no monitor errado: em Administracao escolha o
+  monitor correto para "Tela do show", clique em "Atualizar monitores"
+  e salve. Com apenas um monitor, a tela do show abre em tela cheia
+  sobre ele (o operador continua no comando: use Alt+Tab para voltar).
+- O aplicativo nao abre: execute "Iniciar Palco Studio.bat" para ver a
+  mensagem de erro; confirme que o ZIP foi extraido por completo e que
+  o antivirus nao colocou runtime\bin\javaw.exe ou bin\yt-dlp.exe em
+  quarentena (adicione a pasta do Palco Studio as exclusoes).
+- O plugin do navegador diz "Palco fechado" ou nao aparece o botao:
+  confirme que o Palco Studio esta aberto e que em Administracao >
+  Plugin do navegador o plugin esta ligado (o status deve mostrar
+  "Ativo em http://127.0.0.1:47810"). Se a porta 47810 estiver ocupada
+  por outro programa, o Palco usa a proxima livre (47811, 47812...) e o
+  plugin o encontra sozinho. Em chrome://extensions confira se a
+  extensao foi carregada de uma pasta que ainda existe (nao apague nem
+  mova a pasta plugin\ depois de instalar; se mudar de lugar, remova e
+  carregue de novo).
+- Aviso de rede corporativa/proxy: o yt-dlp usa as configuracoes de rede
+  do Windows; em redes restritas o YouTube pode nao responder.
+
+Licencas de terceiros (ver pasta licencas\)
+-------------------------------------------
+- Eclipse Temurin JRE 21: GPLv2 com Classpath Exception.
+- OpenJFX (JavaFX) 21: GPLv2 com Classpath Exception.
+- VLC 3.0.21: GPLv2 ou posterior (arquivo VLC-COPYING.txt).
+- yt-dlp: Unlicense (dominio publico).
+- vlcj 4: GPLv3.
+- Jackson, SLF4J, JNA: Apache 2.0 / LGPL 2.1.
+
+Suporte e codigo-fonte
+----------------------
+Projeto Java 21 + JavaFX em br.com.palco. Fontes, documentacao tecnica
+e instrucoes de compilacao (Maven) acompanham a entrega.
