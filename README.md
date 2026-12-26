@@ -19,7 +19,7 @@ Tudo fica na página de releases: **[github.com/eudesjustino/palco-studio/releas
 | [`PalcoStudio-Plugin-1.0.0.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Plugin-1.0.0.zip) | Plugin do navegador Chrome/Edge (também vem na pasta `plugin/` do pacote). |
 | [`PalcoStudio-1.0.0-fontes.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-1.0.0-fontes.zip) | Código-fonte Maven + plugin. |
 
-Os arquivos desta release foram gerados com o mesmo receituário do workflow [`release.yml`](ci/github-actions/LEIA-ME.md): a cada release publicada, o GitHub Actions compila o app, monta os pacotes e os anexa aqui automaticamente (para ativar, veja [`ci/github-actions/LEIA-ME.md`](ci/github-actions/LEIA-ME.md)).
+Os arquivos desta release são gerados automaticamente pelo GitHub Actions: a cada release publicada, o workflow [`release.yml`](.github/workflows/release.yml) compila o app, monta os pacotes e os anexa aqui (detalhes em [`LEIA-ME.md`](.github/workflows/LEIA-ME.md)).
 
 No Windows: extraia o ZIP, abra a pasta e dê dois cliques em **`Palco Studio.exe`**. Se o Windows bloquear o arquivo (SmartScreen / Smart App Control), use **Propriedades → Desbloquear** antes de extrair ou execute `Get-ChildItem -Recurse | Unblock-File` na pasta; detalhes no `LEIA-ME-WINDOWS.txt`.
 
