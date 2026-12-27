@@ -120,7 +120,7 @@ O pacote inclui ainda o **ffmpeg** (`bin\ffmpeg.exe` no Windows), usado pelo yt-
 Requisitos: JDK 21, Maven 3.8+, VLC 3 (para tocar vídeos) e yt-dlp no PATH (ou `PALCO_YTDLP`).
 
 ```bash
-mvn test                 # 176 testes unitários (busca, buffer, quadro (LiveFrames), fade-out (FadeOut), runtime de JavaScript (QuickJsAsset, YtDlpJsLog), binários (BinaryManager), retentativas de rede (Net), download, miniaturas, fila, fila persistente, API local, links, paths, settings, stream, processos, relay e resiliência da reprodução online (RelayResilience), buffer da fila como cache (BufferStore, BufferCache) e imagem de espera do show (ShowIdleImage))
+mvn test                 # 189 testes unitários (busca, buffer, quadro (LiveFrames), fade-out (FadeOut), runtime de JavaScript (QuickJsAsset, YtDlpJsLog), binários (BinaryManager), retentativas de rede (Net), download, miniaturas, fila, fila persistente, API local, links, paths, settings, stream, processos, relay e resiliência da reprodução online (RelayResilience), buffer da fila como cache (BufferStore, BufferCache), imagem de espera do show (ShowIdleImage) e telemetria/qualidade do show (ShowTelemetry, PlayerViewQuality))
 mvn -DskipTests package  # gera o jar em target/ (palco-studio-*.jar) e target/lib
 (cd plugin && bash build.sh)  # gera dist/plugin/PalcoStudio-Plugin-*.zip e copia plugin/ para os pacotes
 mvn -q -DskipTests compile

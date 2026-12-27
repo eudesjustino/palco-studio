@@ -11,6 +11,7 @@ import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Cursor;
 import javafx.scene.control.Button;
+import javafx.scene.control.ComboBox;
 import javafx.scene.control.Label;
 import javafx.scene.control.Slider;
 import javafx.scene.control.ProgressIndicator;
@@ -24,6 +25,7 @@ import javafx.scene.paint.Color;
 import javafx.scene.layout.VBox;
 import javafx.scene.shape.Rectangle;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
@@ -40,6 +42,12 @@ public final class PlayerView extends VBox {
     private final ImageView showMirrorImage = new ImageView();
     private final Label showTitle = new Label();
     private final Label showStatus = new Label();
+    /** Resolução, formato, taxa da rede, taxa necessária, buffer e qualidade do show, em tempo real. */
+    private final Label showTelemetry = new Label();
+    /** Qualidade do vídeo no telão: "Automática" (a rede decide) ou uma altura fixa escolhida à mão. */
+    private final ComboBox<String> showQuality = new ComboBox<>();
+    private boolean updatingQuality;
+    private String qualitySignature = "";
     private final Label showQueueInfo = new Label();
     private final Label showLiveBadge = new Label("NO AR");
     private final Label showTime = new Label("0:00");
@@ -103,7 +111,75 @@ public final class PlayerView extends VBox {
             updateShowPlayIcon();
             updateShowBadge();
             rebuildNextList();
+            refreshQualityOptions();
         });
+    }
+
+    /** Alturas oferecidas no seletor de qualidade, até o máximo configurado na Administração. */
+    private static final int[] QUALITY_HEIGHTS = {360, 480, 720, 1080, 1440, 2160};
+
+    /** Reconstrói a lista do seletor se o máximo da Administração mudou e reflete a escolha atual. */
+    private void refreshQualityOptions() {
+        int maxHeight = ctx.settings().maxHeight;
+        List<String> options = new ArrayList<>();
+        options.add("Automática");
+        List<Integer> heights = new ArrayList<>();
+        for (int h : QUALITY_HEIGHTS) {
+            if (h <= maxHeight) {
+                heights.add(h);
+            }
+        }
+        if (maxHeight > 0 && !heights.contains(maxHeight)) {
+            heights.add(maxHeight);
+            heights.sort(Integer::compareTo);
+        }
+        for (int h : heights) {
+            options.add(h + "p");
+        }
+        String signature = String.join("|", options);
+        if (!signature.equals(qualitySignature)) {
+            qualitySignature = signature;
+            updatingQuality = true;
+            try {
+                showQuality.getItems().setAll(options);
+            } finally {
+                updatingQuality = false;
+            }
+        }
+        selectManualQuality(ctx.playback.showManualQualityProperty().get());
+    }
+
+    /** Marca no seletor a qualidade manual em vigor (0 = "Automática"). */
+    private void selectManualQuality(int height) {
+        String wanted = height <= 0 ? "Automática" : height + "p";
+        String match = showQuality.getItems().contains(wanted) ? wanted : "Automática";
+        if (!match.equals(showQuality.getValue())) {
+            updatingQuality = true;
+            try {
+                showQuality.setValue(match);
+            } finally {
+                updatingQuality = false;
+            }
+        }
+    }
+
+    /** Altura em pixels de um item do seletor ("720p" → 720; "Automática" → 0). */
+    static int qualityHeightOf(String label) {
+        if (label == null) {
+            return 0;
+        }
+        int end = 0;
+        while (end < label.length() && Character.isDigit(label.charAt(end))) {
+            end++;
+        }
+        if (end == 0) {
+            return 0;
+        }
+        try {
+            return Integer.parseInt(label.substring(0, end));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     // --------------------------------------------------------------- estados
@@ -231,6 +307,31 @@ public final class PlayerView extends VBox {
         showStatus.getStyleClass().add("show-status-line");
         showStatus.textProperty().bind(ctx.playback.showStatusProperty());
 
+        showTelemetry.getStyleClass().add("show-telemetry");
+        showTelemetry.setWrapText(true);
+        showTelemetry.textProperty().bind(ctx.playback.showTelemetryProperty());
+        showTelemetry.visibleProperty().bind(ctx.playback.showTelemetryProperty().isNotEmpty());
+        showTelemetry.managedProperty().bind(showTelemetry.visibleProperty());
+
+        Label qualityLabel = new Label("Qualidade");
+        qualityLabel.getStyleClass().add("quality-row-label");
+        showQuality.getStyleClass().add("palco-combo");
+        showQuality.setPrefWidth(150);
+        showQuality.setMaxWidth(Double.MAX_VALUE);
+        Ui.tooltip(showQuality, "Qualidade do vídeo no telão. Automática: a rede decide sobe ou desce sozinha. "
+                + "Ou escolha uma altura fixa — a troca prepara o buffer da nova qualidade antes, sem engasgo.");
+        refreshQualityOptions();
+        showQuality.setOnShowing(event -> refreshQualityOptions());
+        showQuality.valueProperty().addListener((obs, old, value) -> {
+            if (updatingQuality || value == null) {
+                return;
+            }
+            ctx.playback.setShowQuality(qualityHeightOf(value));
+        });
+        ctx.playback.showManualQualityProperty().addListener((obs, old, value) -> selectManualQuality(value.intValue()));
+        HBox qualityRow = new HBox(8, qualityLabel, showQuality);
+        qualityRow.setAlignment(Pos.CENTER_LEFT);
+
         HBox showSeekRow = buildSeekRow(showTime, showLength, showSeek,
                 ms -> ctx.playback.showSeek(ms), ctx.playback.showLengthProperty(), ctx.playback.showTimeProperty());
 
@@ -286,7 +387,8 @@ public final class PlayerView extends VBox {
         hint.getStyleClass().add("hint-text");
         hint.setWrapText(true);
 
-        VBox controls = new VBox(10, showTitle, showQueueInfo, showStatus, showSeekRow, transport, volumeRow, hint);
+        VBox controls = new VBox(10, showTitle, showQueueInfo, showStatus, showTelemetry, qualityRow, showSeekRow,
+                transport, volumeRow, hint);
         controls.setMinWidth(310);
         controls.setPrefWidth(340);
         controls.setMaxWidth(380);
