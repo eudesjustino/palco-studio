@@ -6,7 +6,9 @@ import br.com.palco.core.SettingsStore;
 import br.com.palco.domain.Video;
 import br.com.palco.download.DownloadStore;
 import br.com.palco.media.relay.MediaRelay;
+import br.com.palco.media.relay.PrefetchCache;
 import br.com.palco.media.relay.RelaySession;
+import br.com.palco.media.relay.TrackRecovery;
 import br.com.palco.playlist.PlaylistService;
 import javafx.animation.Interpolator;
 import javafx.animation.KeyFrame;
@@ -36,6 +38,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -96,6 +99,14 @@ public final class PlaybackService {
      * (e então repetir com o player tradicional).
      */
     private static final long FRAME_GRACE_MS = 2_500;
+    /** Intervalo entre as medições da qualidade adaptativa (velocidade e buffer à frente). */
+    private static final long QUALITY_POLL_MS = 1_000;
+    /** Espera mínima entre duas quedas de qualidade do mesmo vídeo. */
+    private static final long QUALITY_COOLDOWN_MS = 15_000;
+    /** Quantas vezes a qualidade pode descer no mesmo vídeo (1080 → 720 → 480 → 360). */
+    private static final int MAX_DOWNSHIFTS = 3;
+    /** Buffer à frente (em segundos de vídeo) abaixo do qual a rede é considerada apertada. */
+    private static final double QUALITY_LOW_BUFFER_S = 6.0;
 
     private final StreamResolver resolver;
     private final PlaylistService playlist;
@@ -232,6 +243,31 @@ public final class PlaybackService {
     private long showRequestedAt;
     private int previewLoggedAttempt = -1;
     private int showLoggedAttempt = -1;
+
+    // ------------------------------------------------ qualidade adaptativa (Fase 2)
+    /** Altura máxima escolhida para o show/prévia (0 = a da Administração). Só desce. */
+    private int showQualityHeight;
+    private int previewQualityHeight;
+    private int showDownshifts;
+    private int previewDownshifts;
+    private long showLastDownshiftAt;
+    private long previewLastDownshiftAt;
+    private int showLowSpeedTicks;
+    private int previewLowSpeedTicks;
+    /** Quando o vigia de qualidade atual foi armado (ms) — evita decidir no susto do início. */
+    private long qualityWatchArmedAt;
+    /** Posição (ms) em que a prévia deve continuar depois de uma troca de qualidade/formato. */
+    private long previewResumeMillis;
+    /** Posição inicial (ms) da tentativa atual da prévia (para o vigia de início). */
+    private long previewStartPos;
+    /**
+     * Velocidade de download medida no vídeo anterior (bytes/s). A escolha
+     * inicial do próximo vídeo já leva em conta a rede que o operador tem: se
+     * a última reprodução não acompanhou em 1080p, o próximo já começa mais leve.
+     */
+    private volatile double lastMeasuredBps;
+    /** Vigia da qualidade adaptativa (mede velocidade e buffer enquanto o vídeo toca). */
+    private Timeline qualityWatch;
 
     private Consumer<String> onError = message -> System.err.println("[Palco] " + message);
     private Consumer<String> onInfo = message -> System.out.println("[Palco] " + message);
@@ -853,6 +889,11 @@ public final class PlaybackService {
         previewAttempt = 0;
         previewLocalRetries = 0;
         previewStreamLocal = false;
+        previewQualityHeight = initialQualityHeight();
+        previewResumeMillis = 0;
+        previewStartPos = 0;
+        previewDownshifts = 0;
+        previewLowSpeedTicks = 0;
         previewFrames.clear();
         if (previewImageView != null) {
             previewImageView.setImage(null);
@@ -882,13 +923,16 @@ public final class PlaybackService {
     private void resolveAndPlayPreview(Video video, long gen, int attempt) {
         armPreviewDeadline(gen, attempt);
         boolean compatible = attempt >= 1;
+        int quality = previewQualityHeight > 0 ? previewQualityHeight : settings.get().maxHeight;
         // Se outro vídeo for pedido antes deste terminar, o yt-dlp é encerrado e
         // este pedido é descartado (vale sempre o pedido mais novo).
         java.util.function.BooleanSupplier cancelled = () -> gen != previewGen.get();
+        previewStartPos = Math.max(0, previewResumeMillis);
         executor.submit(() -> {
             ResolvedStream stream;
             try {
-                stream = compatible ? resolver.resolveCompatible(video, cancelled) : resolver.resolve(video, cancelled);
+                stream = compatible ? resolver.resolveCompatible(video, cancelled)
+                        : resolver.resolveQuality(video, quality, cancelled);
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     if (gen != previewGen.get()) {
@@ -925,7 +969,7 @@ public final class PlaybackService {
             if (!stream.local()) {
                 long openedAt = System.nanoTime();
                 try {
-                    relay = relay().open(stream);
+                    relay = relay().open(stream, previewRecovery(video, gen));
                 } catch (RuntimeException e) {
                     String why = messageOf(e);
                     Platform.runLater(() -> {
@@ -1028,12 +1072,23 @@ public final class PlaybackService {
                 : PlaybackSource.local(stream.localFile());
         Diag.log("play", "Prévia " + video.id + ": tentativa " + attempt + " (" + profileLabel(stream, relay) + ")");
         PlayerSession session = previewSession;
+        long resumeAt = previewResumeMillis;
         boolean ok = session.play(source, settings.get().previewVolume);
         Diag.log("play", "Prévia " + video.id + ": VLC " + (ok ? "aceitou o stream" : "recusou o stream"));
         if (!ok) {
             handlePreviewFailure();
         } else {
+            previewResumeMillis = 0;
+            if (resumeAt > 0) {
+                // Troca de formato/qualidade no meio do vídeo: continua do mesmo ponto.
+                previewTime.set(resumeAt);
+                session.seek(resumeAt);
+                previewBuffer.onSeek(resumeAt, previewSeekBase(resumeAt));
+                previewBuffered.set(Math.max(resumeAt, previewBuffered.get()));
+                Diag.log("play", "Prévia " + video.id + ": retomando de " + resumeAt + " ms");
+            }
             armPreviewWatchdog(gen, attempt, session);
+            armQualityWatch(gen, attempt, session);
         }
     }
 
@@ -1058,7 +1113,8 @@ public final class PlaybackService {
             // abre o stream; se nada chegar, isto vira falha e a escada de
             // tentativas continua (antes podia ficar preso em "Tentando outro
             // formato de vídeo...").
-            if (previewTime.get() >= STARTED_MS || previewFrames.frameCount() > previewFramesAtStart) {
+            if (previewTime.get() >= Math.max(STARTED_MS, previewStartPos + STARTED_MS)
+                    || previewFrames.frameCount() > previewFramesAtStart) {
                 stopPreviewWatch();
                 return;
             }
@@ -1149,6 +1205,254 @@ public final class PlaybackService {
         }
     }
 
+    // ------------------------------------------------ qualidade adaptativa (Fase 2)
+
+    private void stopQualityWatch() {
+        if (qualityWatch != null) {
+            qualityWatch.stop();
+            qualityWatch = null;
+        }
+    }
+
+    /**
+     * Vigia da qualidade adaptativa: a cada segundo mede a velocidade real do
+     * download e o buffer à frente, na prévia e no show. Se a rede não entrega
+     * o suficiente para o tempo real do vídeo em duas medições seguidas, o vídeo
+     * continua do mesmo ponto numa qualidade menor (1080p → 720p → 480p → 360p).
+     * Só desce, com espera entre quedas: subir no meio reiniciaria o stream à toa.
+     */
+    private void armQualityWatch(long gen, int attempt, PlayerSession session) {
+        boolean show = showSession == session;
+        stopQualityWatch();
+        qualityWatchArmedAt = System.currentTimeMillis();
+        qualityWatch = new Timeline(new KeyFrame(Duration.millis(QUALITY_POLL_MS), e -> {
+            if (show) {
+                Video video = showVideo.get();
+                RelaySession relay = showRelay;
+                if (gen != showGen.get() || showAttempt != attempt || video == null || !showActive.get()
+                        || showSession != session || showLoading.get()) {
+                    stopQualityWatch();
+                    return;
+                }
+                if (relay != null && showPlaying.get()) {
+                    evaluateQuality(true, video, relay, showTime.get(), showLength.get());
+                }
+            } else {
+                Video video = previewVideo.get();
+                RelaySession relay = previewRelay;
+                if (gen != previewGen.get() || previewAttempt != attempt || video == null
+                        || previewSession != session || previewLoading.get()) {
+                    stopQualityWatch();
+                    return;
+                }
+                if (relay != null && previewPlaying.get()) {
+                    evaluateQuality(false, video, relay, previewTime.get(), previewLength.get());
+                }
+            }
+        }));
+        qualityWatch.setCycleCount(Timeline.INDEFINITE);
+        qualityWatch.play();
+    }
+
+    /**
+     * Decide se a qualidade atual está apertada para a rede medida. Precisa de
+     * dois avisos seguidos (2 s), de o vídeo já ter andado 3 s e de respeitar a
+     * espera entre quedas; nunca desce abaixo de 360p nem mais de 3 vezes no
+     * mesmo vídeo.
+     */
+    private void evaluateQuality(boolean show, Video video, RelaySession relay, long posMs, long lengthMs) {
+        long total = relay.totalBytes();
+        double speed = relay.videoSpeedBps();
+        if (total <= 0 || lengthMs <= 0 || speed <= 0) {
+            return;
+        }
+        double need = total / (lengthMs / 1000.0); // bytes/s necessários para tocar em tempo real
+        double aheadSec = relay.videoAheadBytes() / need;
+        // Guarda a velocidade medida para a escolha inicial do próximo vídeo.
+        lastMeasuredBps = lastMeasuredBps <= 0 ? speed : lastMeasuredBps * 0.6 + speed * 0.4;
+        int current = show ? showQualityHeight : previewQualityHeight;
+        int eff = current > 0 ? current : settings.get().maxHeight;
+        int downshifts = show ? showDownshifts : previewDownshifts;
+        long lastAt = show ? showLastDownshiftAt : previewLastDownshiftAt;
+        if (eff <= 360 || downshifts >= MAX_DOWNSHIFTS) {
+            return;
+        }
+        boolean tight = speed < need * 1.15 && aheadSec < QUALITY_LOW_BUFFER_S;
+        int prev = show ? showLowSpeedTicks : previewLowSpeedTicks;
+        int ticks = tight ? prev + 1 : 0;
+        if (show) {
+            showLowSpeedTicks = ticks;
+        } else {
+            previewLowSpeedTicks = ticks;
+        }
+        // Dois avisos seguidos (2 s), vídeo já andando e pelo menos 3,5 s de
+        // medição: a rajada dos primeiros instantes não pode disparar uma queda.
+        // (Não exige posição >= 3 s: num vídeo que trava por falta de banda a
+        // posição quase não anda e a queda nunca viria.)
+        if (!tight || ticks < 2 || posMs < 500
+                || System.currentTimeMillis() - qualityWatchArmedAt < 3_500) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastAt < QUALITY_COOLDOWN_MS) {
+            return;
+        }
+        int next = nextLowerHeight(eff);
+        if (next <= 0) {
+            return;
+        }
+        String why = String.format(Locale.ROOT, "rede a %.0f KB/s (precisa de %.0f KB/s), buffer à frente de %.1f s",
+                speed / 1024, need / 1024, aheadSec);
+        if (show) {
+            downshiftShow(video, next, posMs, why, now);
+        } else {
+            downshiftPreview(video, next, posMs, why, now);
+        }
+    }
+
+    /** Desce a qualidade do show mantendo a posição atual (o vídeo continua do mesmo ponto). */
+    private void downshiftShow(Video video, int height, long posMs, String why, long now) {
+        Diag.log("play", "Show " + video.id + ": qualidade adaptativa — " + why + "; descendo para " + height
+                + "p e retomando de " + posMs + " ms");
+        showDownshifts++;
+        showLastDownshiftAt = now;
+        showLowSpeedTicks = 0;
+        showQualityHeight = height;
+        showStartMillis = posMs;
+        showSeekStart = false;
+        showAttempt = 0;
+        showFailureAttempt = -1;
+        showFinishedHandled = false;
+        resolver.invalidate(video.id);
+        stopShowWatch();
+        long gen = showGen.incrementAndGet();
+        showLoading.set(true);
+        showPlaying.set(false);
+        showTime.set(posMs);
+        showLength.set(0);
+        showBuffered.set(0);
+        showTotalBytes = 0;
+        showBuffer.reset();
+        showStatus.set("Ajustando a qualidade ao vivo (" + height + "p)...");
+        resetShowSessions();
+        resolveShow(video, gen, 0);
+    }
+
+    /** Desce a qualidade da prévia mantendo a posição atual. */
+    private void downshiftPreview(Video video, int height, long posMs, String why, long now) {
+        Diag.log("play", "Prévia " + video.id + ": qualidade adaptativa — " + why + "; descendo para " + height
+                + "p e retomando de " + posMs + " ms");
+        previewDownshifts++;
+        previewLastDownshiftAt = now;
+        previewLowSpeedTicks = 0;
+        previewQualityHeight = height;
+        previewResumeMillis = posMs;
+        resolver.invalidate(video.id);
+        stopPreviewWatch();
+        stopPreviewDeadline();
+        previewLoading.set(true);
+        previewPlaying.set(false);
+        previewStatus.set("Ajustando a qualidade (" + height + "p)...");
+        previewTime.set(posMs);
+        previewLength.set(0);
+        previewBuffered.set(0);
+        previewTotalBytes = 0;
+        previewBuffer.reset();
+        resetPreviewSession();
+        resolveAndPlayPreview(video, previewGen.get(), 0);
+    }
+
+    /**
+     * Altura máxima para COMEÇAR um vídeo: parte da configuração, mas se a
+     * velocidade medida no vídeo anterior não dava para a qualidade máxima, já
+     * começa mais leve (não espera o buffer apertar para reagir).
+     */
+    private int initialQualityHeight() {
+        int base = settings.get().maxHeight;
+        double bps = lastMeasuredBps;
+        if (bps <= 0 || base <= 480) {
+            return base;
+        }
+        if (bps < 700_000) {
+            return Math.min(base, 360);
+        }
+        if (bps < 1_400_000) {
+            return Math.min(base, 480);
+        }
+        if (bps < 2_400_000) {
+            return Math.min(base, 720);
+        }
+        return base;
+    }
+
+    /** Próximo degrau abaixo (1080 → 720 → 480 → 360); 0 quando não há mais para onde descer. */
+    static int nextLowerHeight(int height) {
+        if (height > 720) {
+            return 720;
+        }
+        if (height > 480) {
+            return 480;
+        }
+        if (height > 360) {
+            return 360;
+        }
+        return 0;
+    }
+
+    /**
+     * Re-resolução no meio da reprodução: quando o servidor recusa o link (URL
+     * expirada) e não há mais endereços alternativos, a faixa do relay pede
+     * endereços novos aqui e continua do mesmo ponto.
+     */
+    private TrackRecovery showRecovery(Video video, long gen) {
+        return () -> {
+            BooleanSupplier cancelled = () -> gen != showGen.get() || !showActive.get();
+            resolver.invalidate(video.id);
+            int quality = showQualityHeight > 0 ? showQualityHeight : settings.get().maxHeight;
+            Diag.log("play", "Show " + video.id + ": re-resolvendo o vídeo (link recusado no meio da reprodução)");
+            return resolver.resolveQuality(video, quality, cancelled);
+        };
+    }
+
+    private TrackRecovery previewRecovery(Video video, long gen) {
+        return () -> {
+            BooleanSupplier cancelled = () -> gen != previewGen.get();
+            resolver.invalidate(video.id);
+            int quality = previewQualityHeight > 0 ? previewQualityHeight : settings.get().maxHeight;
+            Diag.log("play", "Prévia " + video.id + ": re-resolvendo o vídeo (link recusado no meio da reprodução)");
+            return resolver.resolveQuality(video, quality, cancelled);
+        };
+    }
+
+    /**
+     * Pré-carga do próximo item da fila: resolve o link e baixa os primeiros
+     * megabytes em segundo plano enquanto o vídeo atual toca. Quando o próximo
+     * começar, o relay adota esses bytes como começo do cache e o vídeo abre
+     * quase na hora.
+     */
+    private void prefetchNextItem(int index) {
+        if (index < 0 || index + 1 >= playlist.items().size()) {
+            return;
+        }
+        Video next = playlist.items().get(index + 1);
+        if (next == null || next.isLocalFile()) {
+            return;
+        }
+        int quality = initialQualityHeight();
+        executor.submit(() -> {
+            try {
+                ResolvedStream nextStream = resolver.resolveQuality(next, quality, () -> false);
+                if (nextStream == null || nextStream.local() || nextStream.cacheKey() == null) {
+                    return;
+                }
+                relay().prefetch().start(nextStream.cacheKey(), nextStream, PrefetchCache.DEFAULT_BYTES);
+                Diag.log("play", "Próximo item " + next.id + ": pré-carga iniciada (" + profileLabel(nextStream, null) + ")");
+            } catch (RuntimeException e) {
+                Diag.log("play", "Próximo item " + next.id + ": pré-carga não iniciou (" + messageOf(e) + ")");
+            }
+        });
+    }
+
     private void logPreviewStarted() {
         Video video = previewVideo.get();
         if (video == null || previewLoggedAttempt == previewAttempt) {
@@ -1218,10 +1522,14 @@ public final class PlaybackService {
             return;
         }
         if (previewAttempt + 1 < MAX_ONLINE_ATTEMPTS) {
+            // Troca de formato sem reiniciar do começo: continua do ponto atual.
+            long resumeAt = Math.max(previewStartPos, previewTime.get());
+            previewResumeMillis = resumeAt;
+            Diag.log("play", "Prévia " + video.id + ": trocando de formato e retomando de " + resumeAt + " ms");
             previewLoading.set(true);
             previewPlaying.set(false);
             previewStatus.set("Tentando outro formato de vídeo...");
-            previewTime.set(0);
+            previewTime.set(resumeAt);
             previewLength.set(0);
             previewBuffered.set(0);
             previewTotalBytes = 0;
@@ -1393,11 +1701,15 @@ public final class PlaybackService {
         clearShowImages();
         long gen = showGen.incrementAndGet();
         stopShowWatch();
+        stopQualityWatch();
         showRequestedAt = System.nanoTime();
         showLoggedAttempt = -1;
         showFinishedHandled = false;
         showAttempt = 0;
         showSeekStart = false;
+        showQualityHeight = initialQualityHeight();
+        showDownshifts = 0;
+        showLowSpeedTicks = 0;
         showLocalRetries = 0;
         showFailureAttempt = -1;
         // Pedido novo: nada do show anterior (local ou online) pode sobrar aqui —
@@ -1438,13 +1750,8 @@ public final class PlaybackService {
         // terminar ou foi interrompido) é liberado antes, sem carregar estado sujo.
         resetShowSessions();
 
-        // Já deixa o próximo vídeo da fila pronto enquanto o atual abre.
-        int nextIndex = index + 1;
-        if (nextIndex < playlist.items().size()) {
-            Video next = playlist.items().get(nextIndex);
-            executor.submit(() -> resolver.prefetch(next));
-        }
-
+        // O próximo item da fila é pré-carregado (link + primeiros megabytes)
+        // assim que este começar a tocar (ver beginShowPlayback).
         resolveShow(video, gen, 0);
     }
 
@@ -1455,11 +1762,13 @@ public final class PlaybackService {
      */
     private void resolveShow(Video video, long gen, int attempt) {
         boolean compatible = attempt >= 1;
+        int quality = showQualityHeight > 0 ? showQualityHeight : settings.get().maxHeight;
         java.util.function.BooleanSupplier cancelled = () -> gen != showGen.get() || !showActive.get();
         executor.submit(() -> {
             ResolvedStream stream;
             try {
-                stream = compatible ? resolver.resolveCompatible(video, cancelled) : resolver.resolve(video, cancelled);
+                stream = compatible ? resolver.resolveCompatible(video, cancelled)
+                        : resolver.resolveQuality(video, quality, cancelled);
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     if (gen != showGen.get()) {
@@ -1483,7 +1792,7 @@ public final class PlaybackService {
             if (!stream.local()) {
                 long openedAt = System.nanoTime();
                 try {
-                    relay = relay().open(stream);
+                    relay = relay().open(stream, showRecovery(video, gen));
                 } catch (RuntimeException e) {
                     String why = messageOf(e);
                     Platform.runLater(() -> {
@@ -1585,6 +1894,9 @@ public final class PlaybackService {
                 startMirror(stream);
             }
             armShowWatchdog(gen, showAttempt, session);
+            armQualityWatch(gen, showAttempt, session);
+            // O show está tocando: o próximo item da fila já pode ser pré-carregado.
+            prefetchNextItem(playlist.currentIndex());
         } catch (RuntimeException e) {
             failShow("Falha ao abrir a tela do show: " + e.getMessage());
         }
@@ -1663,6 +1975,14 @@ public final class PlaybackService {
             return;
         }
         if (nextAttempt < MAX_ONLINE_ATTEMPTS && canRetryOnline(video)) {
+            // Troca de formato sem reiniciar do começo: se o stream caiu no meio,
+            // o próximo formato continua do ponto onde o show estava.
+            long resumeAt = Math.max(showStartMillis, showTime.get());
+            if (resumeAt != showStartMillis) {
+                Diag.log("play", "Show " + video.id + ": trocando de formato e retomando de " + resumeAt + " ms"
+                        + " (em vez de " + showStartMillis + " ms)");
+            }
+            showStartMillis = resumeAt;
             showAttempt = nextAttempt;
             showSeekStart = false;
             showFailureAttempt = -1;
@@ -1671,7 +1991,7 @@ public final class PlaybackService {
             long gen = showGen.incrementAndGet();
             showLoading.set(true);
             showPlaying.set(false);
-            showTime.set(showStartMillis);
+            showTime.set(resumeAt);
             showLength.set(0);
             showBuffered.set(0);
             showTotalBytes = 0;
@@ -1721,6 +2041,14 @@ public final class PlaybackService {
      * que o app abrir ele é tentado de novo.
      */
     private void fallbackFromFrameMode(Video video, String reason) {
+        // Se o modo quadro a quadro já estava tocando há alguns segundos, o
+        // player tradicional continua do ponto onde o show estava (sem repetir
+        // o começo).
+        long resumeAt = Math.max(showStartMillis, showTime.get());
+        if (resumeAt != showStartMillis) {
+            Diag.log("play", "Show " + video.id + ": modo tradicional vai retomar de " + resumeAt + " ms");
+            showStartMillis = resumeAt;
+        }
         Diag.log("play", "Show " + video.id + ": o modo quadro a quadro não entregou quadros (" + reason
                 + ") — repetindo a tentativa " + showAttempt + " com o player tradicional");
         frameFallback = true;
@@ -1973,6 +2301,7 @@ public final class PlaybackService {
         Diag.log("play", "Show encerrado" + (stopped == null ? "" : " (" + stopped.id + ")"));
         showGen.incrementAndGet();
         stopShowWatch();
+        stopQualityWatch();
         showAttempt = 0;
         showFailureAttempt = -1;
         // Solta os players do show e do espelho antes de esconder a janela; o
@@ -2124,7 +2453,8 @@ public final class PlaybackService {
             if (stream.local()) {
                 source = PlaybackSource.local(stream.localFile());
             } else {
-                relay = relay().open(stream);
+                Video mirrored = showVideo.get();
+                relay = relay().open(stream, mirrored == null ? null : showRecovery(mirrored, showGen.get()));
                 closeRelay(mirrorRelay);
                 mirrorRelay = relay;
                 source = PlaybackSource.online(relay.videoUrl(), relay.audioUrl(), relay.totalBytes());
@@ -2192,6 +2522,7 @@ public final class PlaybackService {
         showGen.incrementAndGet();
         stopPreviewWatch();
         stopShowWatch();
+        stopQualityWatch();
         List<Thread> releases = new ArrayList<>();
         addRelease(releases, previewSession);
         addRelease(releases, showSession);

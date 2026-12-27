@@ -68,6 +68,19 @@ faz hoje:
   anterior; pre-resolucao do 1o item da fila e ao passar o mouse; log em
   logs/palco.log com tempos e vigia de interface ("[ui] Interface travada ha
   N ms").
+- Robustez da reproducao online (Fases 1 e 2): inicio em ate 1 s - se a
+  primeira conexao nao responde em 400 ms, o relay abre uma segunda em
+  paralelo no endereco alternativo do mesmo formato e vale a que entregar os
+  primeiros bytes primeiro; cada formato tem mais de um endereco (pedidos ao
+  yt-dlp em paralelo), e 403/404/410/416 ou queda trocam de endereco antes
+  de trocar de formato; esgotados os enderecos depois que o video comecou, o
+  relay pede enderecos novos ao yt-dlp (mesma qualidade) e continua do byte
+  exato onde parou; troca de formato retoma do ponto em que o show/previa
+  estava; qualidade adaptativa (mede a velocidade real e o buffer a frente
+  a cada 1 s e desce 1080 -> 720 -> 480 -> 360 mantendo a posicao, no maximo
+  3 quedas com 15 s entre elas; a velocidade medida escolhe a qualidade
+  inicial do proximo video); pre-carga do proximo item da fila (primeiros
+  6 MB em tmp/prefetch, aproveitados como comeco do buffer).
 - Fade-out no fim de todo video: por padrao nos ultimos 1,5 s o som e a imagem
   caem ate zero (previa, talao, aba Ao vivo e espelho) e o quadro final fica
   preto; clipes curtos usam um fade proporcional (no maximo a metade do video).

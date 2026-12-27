@@ -31,6 +31,17 @@ public interface StreamResolver {
         return resolveCompatible(video);
     }
 
+    /**
+     * Versão do vídeo limitada a {@code maxHeight} pixels de altura (qualidade
+     * adaptativa: quando a rede não acompanha, o show desce para 720p/480p/360p
+     * mantendo a posição). Implementações que não variam a qualidade devolvem o
+     * stream padrão.
+     */
+    default ResolvedStream resolveQuality(Video video, int maxHeight, BooleanSupplier cancelled)
+            throws StreamResolutionException {
+        return resolve(video, cancelled);
+    }
+
     /** Pré-carrega a resolução em segundo plano; implementações podem ignorar. */
     default void prefetch(Video video) {
     }

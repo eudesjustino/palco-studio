@@ -122,6 +122,26 @@ REPRODUCAO
   H.264 compativel com audio. Se nada tocar, aparece o aviso "Nao foi
   possivel tocar ... online. Verifique a conexao ou baixe o video pela
   Fila para tocar do arquivo baixado." - baixe pela Fila e toque de novo.
+- Inicio em ate 1 s: se a primeira conexao nao responde em 400 ms, o relay
+  abre uma segunda em paralelo (no endereco alternativo do mesmo formato) e
+  vale a que entregar os primeiros bytes primeiro. Cada formato tem mais de
+  um endereco (pedidos ao yt-dlp em paralelo, mesmo container e altura): se
+  um for recusado (403/404/410/416) ou cair, o proximo entra no lugar sem
+  trocar de formato.
+- Link expirado no meio do video: esgotados os enderecos, o relay pede
+  enderecos novos ao yt-dlp (mesma qualidade) e continua do byte exato onde
+  parou, sem o VLC perceber; se precisar trocar de formato, o show e a
+  previa retomam do ponto em que estavam (nao do inicio).
+- Qualidade adaptativa: a cada 1 s o app mede a velocidade real do download
+  e o buffer a frente; se a rede nao sustenta a qualidade atual (velocidade
+  menor que a necessaria e buffer abaixo de 6 s por 2 s seguidos), desce
+  1080 -> 720 -> 480 -> 360 mantendo a posicao (no maximo 3 quedas, 15 s
+  entre elas). A velocidade medida escolhe a qualidade inicial do proximo
+  video.
+- Pre-carga do proximo item: quando o show comeca, o app ja resolve o
+  proximo video da fila e baixa os primeiros 6 MB (video e audio) para
+  tmp\prefetch; ao abrir, o video comeca quase instantaneo e o download
+  continua de onde a pre-carga parou.
 - Vigia de inicio de 6 s: se o player aceita o stream mas nada e lido (nem
   o relay baixa bytes novos), troca de tentativa; stream lento que esta
   carregando nao e interrompido.

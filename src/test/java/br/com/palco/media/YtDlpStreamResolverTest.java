@@ -52,4 +52,42 @@ class YtDlpStreamResolverTest {
         // invalidar por id apaga os dois perfis (prefixo comum)
         assertTrue(compat.startsWith("abc@"));
     }
+
+    @Test
+    void enderecoAlternativoMantemAAlturaEMudaOContainer() {
+        String padrao = YtDlpStreamResolver.alternateSelector(1080, false);
+        assertTrue(padrao.contains("height<=1080"), padrao);
+        assertTrue(padrao.contains("ext=webm"), "o alternativo do perfil padrão tenta VP9/WebM: " + padrao);
+        assertTrue(padrao.contains("+ba"), "continua DASH (vídeo + áudio): " + padrao);
+        String compat = YtDlpStreamResolver.alternateSelector(720, true);
+        assertTrue(compat.contains("height<=720"), compat);
+        assertTrue(!compat.contains("+ba"), "o alternativo do compatível continua arquivo único: " + compat);
+        // o alternativo nunca é igual ao principal
+        assertTrue(!padrao.equals(YtDlpStreamResolver.formatSelector(1080, false)));
+        assertTrue(!compat.equals(YtDlpStreamResolver.formatSelector(720, true)));
+    }
+
+    @Test
+    void streamResolvidoGuardaChaveDePreCargaEEnderecosAlternativos() {
+        ResolvedStream simples = ResolvedStream.remote("https://x/v", "https://x/a", "t", 1000);
+        assertTrue(simples.mediaAlternates().isEmpty());
+        assertTrue(simples.audioAlternates().isEmpty());
+        assertTrue(simples.cacheKey() == null);
+        ResolvedStream com = simples.withCacheKey("abc@1080")
+                .withAlternates(java.util.List.of("https://x/v2"), java.util.List.of("https://x/a2"));
+        assertEquals("abc@1080", com.cacheKey());
+        assertEquals(java.util.List.of("https://x/v2"), com.mediaAlternates());
+        assertEquals(java.util.List.of("https://x/a2"), com.audioAlternates());
+        assertEquals(simples.mediaUrl(), com.mediaUrl());
+        assertEquals(simples.totalBytes(), com.totalBytes());
+    }
+
+    @Test
+    void degrausDaQualidadeAdaptativa() {
+        assertEquals(720, PlaybackService.nextLowerHeight(1080));
+        assertEquals(480, PlaybackService.nextLowerHeight(720));
+        assertEquals(360, PlaybackService.nextLowerHeight(480));
+        assertEquals(0, PlaybackService.nextLowerHeight(360), "360p é o piso: não desce mais");
+        assertEquals(0, PlaybackService.nextLowerHeight(240));
+    }
 }

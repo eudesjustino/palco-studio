@@ -1,6 +1,7 @@
 package br.com.palco.media.relay;
 
 import br.com.palco.core.Diag;
+import br.com.palco.media.ResolvedStream;
 import com.sun.net.httpserver.HttpExchange;
 
 import java.io.IOException;
@@ -13,7 +14,15 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Uma "faixa" de mídia entregue ao VLC pelo relay local: o Palco baixa o
@@ -28,12 +37,25 @@ import java.time.Duration;
  *   <li><b>início pelos primeiros bytes</b>: assim que o primeiro bloco chega
  *       ao cache, o VLC já pode tocar (o relay espera no máximo
  *       {@link #SERVE_WAIT_MS} por bytes que ainda não chegaram);</li>
+ *   <li><b>início em paralelo</b> (hedged): se a primeira conexão não responder
+ *       em {@link #hedgeDelayMs}, uma segunda é aberta ao mesmo tempo e vale a
+ *       que entregar os primeiros bytes primeiro;</li>
+ *   <li><b>troca de endereço</b>: cada faixa pode ter mais de um endereço para o
+ *       mesmo formato; se um for recusado (403/404/410/416) ou cair, o próximo
+ *       entra no lugar sem trocar de formato;</li>
+ *   <li><b>re-resolução no meio da reprodução</b>: se todos os endereços
+ *       falharem depois que o vídeo já começou (link expirado), a faixa pede ao
+ *       {@link TrackRecovery} endereços novos para o mesmo vídeo e continua do
+ *       ponto exato onde parou (o VLC não percebe);</li>
  *   <li><b>retomada transparente</b>: se a conexão cair, reconecta com
- *       {@code Range} do ponto onde parou — o VLC não percebe a queda;</li>
+ *       {@code Range} do ponto onde parou;</li>
  *   <li><b>seek rápido</b>: um pedido {@code Range} para fora do trecho já
  *       baixado reinicia o download naquele ponto (sem baixar o meio);</li>
+ *   <li><b>pré-carga</b>: os primeiros bytes que já estavam em disco (baixados
+ *       enquanto o item anterior tocava) viram o começo do cache;</li>
  *   <li><b>leitura adiantada limitada</b> ({@link #LOOKAHEAD_BYTES}) para não
- *       encher o disco em vídeos longos.</li>
+ *       encher o disco em vídeos longos, e medição da velocidade real de
+ *       download para a qualidade adaptativa.</li>
  * </ul>
  *
  * <p>O download usa {@link HttpClient}: fechar o corpo da resposta cancela a
@@ -51,10 +73,20 @@ final class RelayTrack implements AutoCloseable {
     private static final Duration RESPONSE_TIMEOUT = Duration.ofSeconds(15);
     /** Sem nenhum byte novo por este tempo, a conexão é considerada travada e refeita. */
     private static final long READ_TIMEOUT_MS = 8_000;
-    /** Reconexões seguidas sem nenhum byte novo antes de desistir. */
+    /** Reconexões seguidas sem nenhum byte novo antes de trocar de endereço/desistir. */
     private static final int MAX_RESUMES = 6;
     /** Quanto uma resposta ao VLC espera por bytes que ainda não chegaram do upstream. */
     private static final long SERVE_WAIT_MS = 15_000;
+    /**
+     * Depois deste tempo sem o primeiro byte, uma segunda conexão é aberta em
+     * paralelo (início "hedged"). É curto de propósito: a regra do Palco é o
+     * vídeo começar a tocar em até 1 s, então não dá para esperar 1,5 s por uma
+     * conexão que pode estar travada. Os testes ajustam o valor.
+     */
+    static final long DEFAULT_HEDGE_DELAY_MS = 400;
+    static volatile long hedgeDelayMs = DEFAULT_HEDGE_DELAY_MS;
+    /** Quantas vezes, no máximo, a faixa pede endereços novos (re-resolução) no meio da reprodução. */
+    private static final int MAX_REFRESHES = 2;
 
     /** Cliente HTTP compartilhado por todas as faixas (conexões HTTP/1.1, redirecionamentos seguidos). */
     private static final HttpClient CLIENT = HttpClient.newBuilder()
@@ -64,13 +96,20 @@ final class RelayTrack implements AutoCloseable {
             .build();
 
     private final String name;
-    private final String url;
+    private final boolean audio;
     private final String userAgent;
     private final String referer;
     private final Path file;
+    private final TrackRecovery recovery;
     private final Object lock = new Object();
 
     // Estado protegido por lock.
+    /** Endereços para o mesmo formato; o primeiro é o principal. */
+    private List<String> urls;
+    /** Índice do endereço em uso. */
+    private int urlIndex;
+    /** Quantas re-resoluções já foram pedidas. */
+    private int refreshes;
     /** Offset no arquivo do upstream correspondente ao byte 0 do cache. */
     private long base;
     /** Bytes válidos no cache: [0, watermark). */
@@ -84,6 +123,10 @@ final class RelayTrack implements AutoCloseable {
     private long servedPos;
     /** Muda a cada reinício do download (seek); o worker descarta o que estava lendo. */
     private int generation;
+    /** Velocidade medida (média móvel, bytes/s) e acumulador da janela atual. */
+    private double speedBps;
+    private long speedWindowStart = System.nanoTime();
+    private long speedWindowBytes;
 
     private final RandomAccessFile raf;
     /** Corpo da resposta que está sendo lido agora (fechá-lo cancela a conexão). */
@@ -92,14 +135,51 @@ final class RelayTrack implements AutoCloseable {
     private final Thread worker;
     private final Thread stallWatch;
 
-    RelayTrack(String name, String url, String userAgent, String referer, Path file) throws IOException {
+    /**
+     * @param urls      endereços para o mesmo formato (o primeiro é o principal)
+     * @param file      arquivo de cache da faixa
+     * @param recovery  como pedir endereços novos no meio da reprodução (pode ser null)
+     * @param seed      arquivo com os primeiros bytes já baixados (pré-carga), ou null
+     * @param knownTotal tamanho total informado pela URL (0 se desconhecido)
+     */
+    RelayTrack(String name, boolean audio, List<String> urls, String userAgent, String referer, Path file,
+               TrackRecovery recovery, Path seed, long knownTotal) throws IOException {
+        if (urls == null || urls.isEmpty()) {
+            throw new IOException("faixa sem endereço");
+        }
         this.name = name;
-        this.url = url;
+        this.audio = audio;
+        this.urls = List.copyOf(urls);
         this.userAgent = userAgent;
         this.referer = referer;
         this.file = file;
+        this.recovery = recovery;
+        if (knownTotal > 0) {
+            this.total = knownTotal;
+        }
         Files.deleteIfExists(file);
+        boolean seeded = false;
+        if (seed != null) {
+            try {
+                if (Files.isRegularFile(seed) && Files.size(seed) > 0) {
+                    Files.move(seed, file, StandardCopyOption.REPLACE_EXISTING);
+                    seeded = true;
+                }
+            } catch (IOException e) {
+                Diag.log("relay", name + ": pré-carga descartada (" + e.getMessage() + ")");
+            }
+        }
         this.raf = new RandomAccessFile(file.toFile(), "rw");
+        if (seeded) {
+            long size = raf.length();
+            if (total > 0 && size > total) {
+                size = total;
+                raf.setLength(size);
+            }
+            watermark = size;
+            servedPos = 0;
+            Diag.log("relay", name + ": pré-carga aproveitada — " + kb(size) + " já no buffer");
+        }
         this.worker = Thread.ofVirtual().name("palco-relay-" + name).start(this::run);
         this.stallWatch = Thread.ofVirtual().name("palco-relay-wd-" + name).start(this::watchStall);
     }
@@ -140,6 +220,20 @@ final class RelayTrack implements AutoCloseable {
         }
     }
 
+    /** Velocidade de download medida (bytes/s, média móvel); 0 enquanto nada chegou. */
+    double speedBps() {
+        synchronized (lock) {
+            return speedBps;
+        }
+    }
+
+    /** Bytes já baixados à frente do ponto que o VLC leu por último (o "buffer à frente"). */
+    long aheadBytes() {
+        synchronized (lock) {
+            return Math.max(0, base + watermark - servedPos);
+        }
+    }
+
     String error() {
         synchronized (lock) {
             return error;
@@ -158,54 +252,106 @@ final class RelayTrack implements AutoCloseable {
         if (bytes < 1024 * 1024) {
             return (bytes / 1024) + " KB";
         }
-        return String.format(java.util.Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
+        return String.format(Locale.ROOT, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     // ---------------------------------------------------------------- download
 
+    /** Conexão aberta com o servidor de vídeo e qual endereço respondeu. */
+    private record Conn(HttpResponse<InputStream> response, int urlIndex) {
+    }
+
     private void run() {
         int resumes = 0;
+        int seenGen = -1;
+        boolean hedged = false;
         while (true) {
             long start;
             int gen;
+            int idx;
+            boolean allowHedge;
             synchronized (lock) {
                 if (closed || eof || error != null) {
-                    return;
+                    if (closed || error != null) {
+                        return;
+                    }
+                }
+                if (generation != seenGen) {
+                    seenGen = generation;
+                    resumes = 0;
+                    hedged = false;
+                }
+                if (eof || (total > 0 && base + watermark >= total)) {
+                    // Já temos o arquivo inteiro (pré-carga, fim do trecho ou o
+                    // VLC pediu o fim do arquivo). O worker NÃO morre: fica
+                    // esperando um seek (nova geração) para voltar a baixar.
+                    eof = true;
+                    lock.notifyAll();
+                    while (!closed && generation == seenGen) {
+                        try {
+                            lock.wait(500);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (closed) {
+                        return;
+                    }
+                    continue;
                 }
                 start = base + watermark;
                 gen = generation;
+                idx = urlIndex;
+                // Hedge na primeira conexão de cada geração (início, seek ou
+                // retomada da pré-carga): se a principal travar, a segunda
+                // entrega os bytes e o buffer não fica parado esperando.
+                allowHedge = !hedged;
+                if (allowHedge) {
+                    hedged = true;
+                }
             }
             InputStream in = null;
             long attemptAt = System.nanoTime();
             try {
-                HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
-                        .timeout(RESPONSE_TIMEOUT)
-                        .header("User-Agent", userAgent)
-                        .header("Accept", "*/*")
-                        .header("Accept-Encoding", "identity")
-                        .header("Range", "bytes=" + start + "-")
-                        .GET();
-                if (referer != null && !referer.isBlank()) {
-                    builder.header("Referer", referer);
-                }
-                HttpResponse<InputStream> response = CLIENT.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+                Conn conn = open(start, idx, allowHedge);
+                HttpResponse<InputStream> response = conn.response();
                 in = response.body();
                 lastDataAt = System.currentTimeMillis();
                 currentIn = in;
                 int code = response.statusCode();
                 Diag.log("relay", name + ": servidor de vídeo respondeu HTTP " + code + " em "
-                        + (System.nanoTime() - attemptAt) / 1_000_000 + " ms (a partir de " + start + ")");
+                        + (System.nanoTime() - attemptAt) / 1_000_000 + " ms (a partir de " + start
+                        + (conn.urlIndex() != idx ? ", endereço alternativo" : "") + ")");
                 if (code != 206 && code != 200) {
                     closeQuietly(in);
                     in = null;
                     currentIn = null;
                     String msg = "HTTP " + code;
                     if (code == 403 || code == 404 || code == 410 || code == 416) {
-                        fail("servidor de vídeo recusou o link (" + msg + ")");
+                        if (code == 416) {
+                            // 416 no ponto onde o nosso cache termina: o arquivo
+                            // acabou ali (ex.: a pré-carga já trouxe a faixa de
+                            // áudio inteira e o total ainda era desconhecido).
+                            long end = totalFrom416(response, start);
+                            synchronized (lock) {
+                                if (total <= 0 && end > 0) {
+                                    total = end;
+                                }
+                            }
+                            if (finishedByTotal(start)) {
+                                continue; // fim do arquivo: o laço espera um seek
+                            }
+                        }
+                        if (recover("servidor de vídeo recusou o link (" + msg + ")", gen)) {
+                            continue;
+                        }
                         return;
                     }
                     if (++resumes > MAX_RESUMES) {
-                        fail("servidor de vídeo respondeu " + msg);
+                        if (recover("servidor de vídeo respondeu " + msg, gen)) {
+                            continue;
+                        }
                         return;
                     }
                     sleepQuiet(250L * resumes);
@@ -257,6 +403,7 @@ final class RelayTrack implements AutoCloseable {
                                     if (total < 0) {
                                         total = base + watermark;
                                     }
+                                    flushSpeed();
                                     lock.notifyAll();
                                 }
                             }
@@ -301,6 +448,7 @@ final class RelayTrack implements AutoCloseable {
                             raf.seek(watermark);
                             raf.write(buf, 0, n);
                             watermark += n;
+                            noteBytes(n);
                             lock.notifyAll();
                             resumes = 0;
                         }
@@ -322,7 +470,9 @@ final class RelayTrack implements AutoCloseable {
                     continue;
                 }
                 if (++resumes > MAX_RESUMES) {
-                    fail("conexão com o vídeo caiu: " + e.getMessage());
+                    if (recover("conexão com o vídeo caiu: " + e.getMessage(), gen)) {
+                        continue;
+                    }
                     return;
                 }
                 sleepQuiet(200L * resumes);
@@ -331,7 +481,9 @@ final class RelayTrack implements AutoCloseable {
                 return;
             } catch (RuntimeException e) {
                 if (++resumes > MAX_RESUMES) {
-                    fail("falha ao baixar o vídeo: " + e);
+                    if (recover("falha ao baixar o vídeo: " + e, gen)) {
+                        continue;
+                    }
                     return;
                 }
                 sleepQuiet(200L * resumes);
@@ -339,6 +491,263 @@ final class RelayTrack implements AutoCloseable {
                 currentIn = null;
                 closeQuietly(in);
             }
+        }
+    }
+
+    /** Acumula a velocidade medida (chamado com lock). */
+    private void noteBytes(int n) {
+        speedWindowBytes += n;
+        if (System.nanoTime() - speedWindowStart >= 500_000_000L) {
+            flushSpeed();
+        }
+    }
+
+    /** Fecha a janela de medição e atualiza a média móvel da velocidade (chamado com lock). */
+    private void flushSpeed() {
+        long now = System.nanoTime();
+        long elapsed = now - speedWindowStart;
+        if (speedWindowBytes > 0 && elapsed > 2_000_000L) {
+            double inst = speedWindowBytes / (elapsed / 1_000_000_000.0);
+            speedBps = speedBps <= 0 ? inst : speedBps * 0.55 + inst * 0.45;
+        }
+        speedWindowBytes = 0;
+        speedWindowStart = now;
+    }
+
+    /** O servidor respondeu 416 porque o trecho pedido começa no fim do arquivo? */
+    private boolean finishedByTotal(long start) {
+        synchronized (lock) {
+            if (total > 0 && start >= total) {
+                eof = true;
+                lock.notifyAll();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /** Tamanho total informado no 416 ({@code Content-Range: bytes *}{@code /N}); senão, o próprio ponto pedido. */
+    private static long totalFrom416(HttpResponse<?> response, long start) {
+        String cr = response.headers().firstValue("content-range").orElse(null);
+        if (cr != null) {
+            int slash = cr.lastIndexOf('/');
+            if (slash > 0) {
+                try {
+                    long t = Long.parseLong(cr.substring(slash + 1).trim());
+                    if (t > 0) {
+                        return t;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        return start;
+    }
+
+    private HttpRequest request(String url, long start) {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
+                .timeout(RESPONSE_TIMEOUT)
+                .header("User-Agent", userAgent)
+                .header("Accept", "*/*")
+                .header("Accept-Encoding", "identity")
+                .header("Range", "bytes=" + start + "-")
+                .GET();
+        if (referer != null && !referer.isBlank()) {
+            builder.header("Referer", referer);
+        }
+        return builder.build();
+    }
+
+    private String urlAt(int index) {
+        synchronized (lock) {
+            return urls.get(Math.max(0, Math.min(index, urls.size() - 1)));
+        }
+    }
+
+    /** Próximo endereço diferente do atual, ou -1 quando não há outro. */
+    private int alternateIndex(int current) {
+        synchronized (lock) {
+            if (urls.size() < 2) {
+                return -1;
+            }
+            return (current + 1) % urls.size();
+        }
+    }
+
+    /**
+     * Abre a conexão de download. Com {@code allowHedge}, a primeira conexão é
+     * disparada e, se não responder em {@link #hedgeDelayMs}, uma segunda é
+     * aberta em paralelo (no endereço alternativo, se houver; senão no mesmo) —
+     * vale a que responder primeiro e a outra é fechada.
+     */
+    private Conn open(long start, int idx, boolean allowHedge) throws IOException, InterruptedException {
+        String url = urlAt(idx);
+        long t0 = System.nanoTime();
+        if (!allowHedge) {
+            return new Conn(CLIENT.send(request(url, start), HttpResponse.BodyHandlers.ofInputStream()), idx);
+        }
+        int alt = alternateIndex(idx);
+        String altUrl = alt >= 0 ? urlAt(alt) : url;
+        CompletableFuture<HttpResponse<InputStream>> first =
+                CLIENT.sendAsync(request(url, start), HttpResponse.BodyHandlers.ofInputStream());
+        try {
+            HttpResponse<InputStream> r = first.get(hedgeDelayMs, TimeUnit.MILLISECONDS);
+            Diag.log("relay", name + ": conexão principal respondeu em "
+                    + (System.nanoTime() - t0) / 1_000_000 + " ms");
+            return new Conn(r, idx);
+        } catch (TimeoutException slow) {
+            Diag.log("relay", name + ": sem resposta em " + hedgeDelayMs + " ms — abrindo uma segunda conexão em paralelo");
+        } catch (ExecutionException failed) {
+            // A principal falhou antes do prazo: tenta o alternativo (ou a mesma) na hora.
+            String why = failed.getCause() == null ? String.valueOf(failed) : failed.getCause().toString();
+            Diag.log("relay", name + ": conexão principal falhou (" + why + ") — tentando o endereço alternativo");
+            int used = alt >= 0 ? alt : idx;
+            Conn conn = new Conn(CLIENT.send(request(altUrl, start), HttpResponse.BodyHandlers.ofInputStream()), used);
+            preferUrl(used, idx);
+            return conn;
+        }
+        CompletableFuture<HttpResponse<InputStream>> second =
+                CLIENT.sendAsync(request(altUrl, start), HttpResponse.BodyHandlers.ofInputStream());
+        CompletableFuture<Conn> winner = new CompletableFuture<>();
+        first.whenComplete((r, e) -> {
+            if (e != null) {
+                winner.completeExceptionally(e);
+            } else {
+                winner.complete(new Conn(r, idx));
+            }
+        });
+        second.whenComplete((r, e) -> {
+            if (e != null) {
+                winner.completeExceptionally(e);
+            } else {
+                winner.complete(new Conn(r, alt >= 0 ? alt : idx));
+            }
+        });
+        try {
+            Conn win = winner.get(RESPONSE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            // A conexão perdedora é fechada assim que (se) responder.
+            closeWhenDone(first, win.response());
+            closeWhenDone(second, win.response());
+            Diag.log("relay", name + ": segunda conexão venceu em " + (System.nanoTime() - t0) / 1_000_000
+                    + " ms (endereço " + (win.urlIndex() == idx ? "principal" : "alternativo") + ")");
+            preferUrl(win.urlIndex(), idx);
+            return win;
+        } catch (TimeoutException e) {
+            closeWhenDone(first, null);
+            closeWhenDone(second, null);
+            throw new IOException("servidor de vídeo não respondeu em " + RESPONSE_TIMEOUT.toSeconds() + " s");
+        } catch (ExecutionException e) {
+            closeWhenDone(first, null);
+            closeWhenDone(second, null);
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException io) {
+                throw io;
+            }
+            throw new IOException("falha ao conectar ao servidor de vídeo: " + cause);
+        }
+    }
+
+    /** Passa a usar o endereço que respondeu (as próximas retomadas vão direto nele). */
+    private void preferUrl(int used, int expected) {
+        if (used == expected) {
+            return;
+        }
+        synchronized (lock) {
+            if (!closed && urlIndex == expected && used >= 0 && used < urls.size()) {
+                urlIndex = used;
+                Diag.log("relay", name + ": usando o endereço alternativo " + (used + 1) + " de " + urls.size()
+                        + " nas próximas retomadas");
+            }
+        }
+    }
+
+    private static void closeWhenDone(CompletableFuture<HttpResponse<InputStream>> future, HttpResponse<InputStream> keep) {
+        future.whenComplete((r, e) -> {
+            if (r != null && r != keep) {
+                closeQuietly(r.body());
+            }
+        });
+    }
+
+    /**
+     * Recusa definitiva (403/404/410/416) ou quedas demais: tenta o próximo
+     * endereço do mesmo formato; esgotados, pede endereços novos ao
+     * {@link TrackRecovery} (se o vídeo já começou); senão marca o erro.
+     * Devolve {@code true} quando o worker deve continuar tentando.
+     */
+    private boolean recover(String reason, int gen) {
+        int refreshesNow;
+        boolean midPlay;
+        synchronized (lock) {
+            if (closed || error != null) {
+                return false;
+            }
+            if (generation != gen) {
+                return true; // seek pedido no meio: o laço reconecta no novo ponto
+            }
+            if (urlIndex + 1 < urls.size()) {
+                urlIndex++;
+                Diag.log("relay", name + ": " + reason + " — trocando para o endereço alternativo " + (urlIndex + 1)
+                        + " de " + urls.size());
+                return true;
+            }
+            refreshesNow = refreshes;
+            midPlay = base + watermark > 0;
+        }
+        TrackRecovery rec = recovery;
+        if (rec != null && midPlay && refreshesNow < MAX_REFRESHES) {
+            Diag.log("relay", name + ": " + reason + " — pedindo endereços novos para o mesmo vídeo (re-resolução "
+                    + (refreshesNow + 1) + ")");
+            ResolvedStream fresh = null;
+            try {
+                fresh = rec.refresh();
+            } catch (Exception e) {
+                Diag.log("relay", name + ": não foi possível re-resolver o vídeo: " + e.getMessage());
+            }
+            if (fresh != null && !fresh.local()) {
+                List<String> candidates = candidatesFor(fresh, audio);
+                synchronized (lock) {
+                    if (closed) {
+                        return false;
+                    }
+                    if (generation != gen) {
+                        return true;
+                    }
+                    if (!candidates.isEmpty()) {
+                        urls = List.copyOf(candidates);
+                        urlIndex = 0;
+                        refreshes = refreshesNow + 1;
+                        if (total <= 0 && fresh.totalBytes() > 0) {
+                            total = fresh.totalBytes();
+                        }
+                        Diag.log("relay", name + ": " + candidates.size() + " endereço(s) novo(s) — retomando de "
+                                + (base + watermark));
+                        lock.notifyAll();
+                        return true;
+                    }
+                }
+            }
+        }
+        fail(reason);
+        return false;
+    }
+
+    /** Endereços de uma faixa (principal + alternativos) para um stream resolvido. */
+    static List<String> candidatesFor(ResolvedStream stream, boolean audio) {
+        List<String> out = new ArrayList<>();
+        addUrl(out, audio ? stream.audioUrl() : stream.mediaUrl());
+        List<String> alts = audio ? stream.audioAlternates() : stream.mediaAlternates();
+        if (alts != null) {
+            for (String u : alts) {
+                addUrl(out, u);
+            }
+        }
+        return out;
+    }
+
+    private static void addUrl(List<String> out, String url) {
+        if (url != null && !url.isBlank() && !out.contains(url)) {
+            out.add(url);
         }
     }
 
@@ -368,14 +777,21 @@ final class RelayTrack implements AutoCloseable {
 
     /** Pausa o download quando ele já está {@link #LOOKAHEAD_BYTES} à frente do VLC. */
     private void throttle() throws IOException {
+        boolean waited = false;
         synchronized (lock) {
             while (!closed && watermark - (servedPos - base) > lookaheadBytes) {
+                waited = true;
                 try {
                     lock.wait(200);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                     throw new IOException("interrompido");
                 }
+            }
+            if (waited) {
+                // O tempo parado (buffer cheio) não conta como lentidão da rede.
+                speedWindowStart = System.nanoTime();
+                speedWindowBytes = 0;
             }
         }
     }
@@ -447,6 +863,8 @@ final class RelayTrack implements AutoCloseable {
             error = null;
             servedPos = target;
             generation++;
+            speedWindowStart = System.nanoTime();
+            speedWindowBytes = 0;
             try {
                 raf.setLength(0);
             } catch (IOException ignored) {
@@ -480,13 +898,17 @@ final class RelayTrack implements AutoCloseable {
             end = parsed[1];
         }
         boolean needRestart;
+        boolean beyondEnd;
         synchronized (lock) {
             if (closed) {
                 ex.sendResponseHeaders(503, -1);
                 ex.close();
                 return;
             }
-            needRestart = start < base || start > base + watermark;
+            // O VLC costuma sondar o fim do arquivo (índice do MP4): responder
+            // 416 direto, sem jogar fora o buffer que já foi baixado.
+            beyondEnd = total > 0 && start >= total;
+            needRestart = !beyondEnd && (start < base || start > base + watermark);
         }
         Diag.log("relay", name + ": VLC pediu " + (range == null ? "o arquivo inteiro" : range)
                 + (needRestart ? " (reiniciando o download no ponto)" : " (do buffer)"));
@@ -496,7 +918,7 @@ final class RelayTrack implements AutoCloseable {
         long totalNow;
         long deadline = System.currentTimeMillis() + SERVE_WAIT_MS;
         synchronized (lock) {
-            while (!closed && error == null && !eof && start >= base + watermark
+            while (!beyondEnd && !closed && error == null && !eof && start >= base + watermark
                     && System.currentTimeMillis() < deadline) {
                 try {
                     lock.wait(100);
@@ -510,7 +932,7 @@ final class RelayTrack implements AutoCloseable {
                 ex.close();
                 return;
             }
-            if (start >= base + watermark && (error != null || System.currentTimeMillis() >= deadline)) {
+            if (!beyondEnd && start >= base + watermark && (error != null || System.currentTimeMillis() >= deadline)) {
                 ex.sendResponseHeaders(503, -1);
                 ex.close();
                 return;

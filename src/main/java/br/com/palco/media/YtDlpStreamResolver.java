@@ -18,6 +18,8 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -32,14 +34,31 @@ import java.util.function.Supplier;
  * Para abrir mais rápido, a resolução prefere um único arquivo MP4 progressivo
  * (áudio e vídeo juntos, sem segundo stream) e chamadas simultâneas para o
  * mesmo vídeo compartilham o mesmo processo do yt-dlp.
+ *
+ * <p>Junto com o endereço principal, uma segunda chamada em paralelo pede ao
+ * yt-dlp o MESMO formato em outro contêiner/codec (por exemplo 1080p VP9/WebM
+ * quando o principal é 1080p H.264/MP4). Esses endereços alternativos ficam
+ * guardados no {@link ResolvedStream}: se o servidor recusar o principal
+ * (403/410) ou a conexão cair, o relay troca para o alternativo sem trocar de
+ * formato nem de qualidade.</p>
  */
 public final class YtDlpStreamResolver implements StreamResolver {
     private static final long CACHE_TTL_MS = Duration.ofMinutes(8).toMillis();
     private static final Duration TIMEOUT = Duration.ofSeconds(45);
+    /** Quanto esperar pelo formato alternativo (roda em paralelo; não atrasa o início). */
+    private static final long ALTERNATE_GRACE_MS = 900;
+    /** Executor das chamadas em paralelo (threads virtuais). */
+    private static final ExecutorService PARALLEL = Executors.newVirtualThreadPerTaskExecutor();
 
-    private record CachedUrls(String mediaUrl, String audioUrl, long totalBytes, long resolvedAt) {
+    private record CachedUrls(String mediaUrl, String audioUrl, long totalBytes, long resolvedAt,
+                              List<String> mediaAlternates, List<String> audioAlternates) {
         boolean valid() {
             return System.currentTimeMillis() - resolvedAt < CACHE_TTL_MS;
+        }
+
+        ResolvedStream toStream(Video video, String cacheKey) {
+            return new ResolvedStream(mediaUrl, audioUrl, null, video.title, totalBytes, cacheKey,
+                    mediaAlternates, audioAlternates);
         }
     }
 
@@ -68,12 +87,12 @@ public final class YtDlpStreamResolver implements StreamResolver {
 
     @Override
     public ResolvedStream resolve(Video video) {
-        return resolveInternal(video, false, () -> false);
+        return resolveInternal(video, false, () -> false, 0);
     }
 
     @Override
     public ResolvedStream resolve(Video video, BooleanSupplier cancelled) {
-        return resolveInternal(video, false, cancelled);
+        return resolveInternal(video, false, cancelled, 0);
     }
 
     /**
@@ -84,15 +103,21 @@ public final class YtDlpStreamResolver implements StreamResolver {
      */
     @Override
     public ResolvedStream resolveCompatible(Video video) {
-        return resolveInternal(video, true, () -> false);
+        return resolveInternal(video, true, () -> false, 0);
     }
 
     @Override
     public ResolvedStream resolveCompatible(Video video, BooleanSupplier cancelled) {
-        return resolveInternal(video, true, cancelled);
+        return resolveInternal(video, true, cancelled, 0);
     }
 
-    private ResolvedStream resolveInternal(Video video, boolean compatible, BooleanSupplier cancelled) {
+    /** Qualidade limitada a {@code maxHeight} pixels (qualidade adaptativa do show/prévia). */
+    @Override
+    public ResolvedStream resolveQuality(Video video, int maxHeight, BooleanSupplier cancelled) {
+        return resolveInternal(video, false, cancelled, Math.max(144, maxHeight));
+    }
+
+    private ResolvedStream resolveInternal(Video video, boolean compatible, BooleanSupplier cancelled, int maxHeightOverride) {
         if (cancelled.getAsBoolean()) {
             throw new ProcessRunner.CancelledException();
         }
@@ -110,11 +135,11 @@ public final class YtDlpStreamResolver implements StreamResolver {
             return ResolvedStream.local(Path.of(local.get().path), video.title);
         }
 
-        int maxHeight = settings.get().maxHeight;
+        int maxHeight = maxHeightOverride > 0 ? maxHeightOverride : settings.get().maxHeight;
         String key = cacheKey(video.id, maxHeight, compatible);
         CachedUrls cached = cache.get(key);
         if (cached != null && cached.valid()) {
-            return ResolvedStream.remote(cached.mediaUrl(), cached.audioUrl(), video.title, cached.totalBytes());
+            return cached.toStream(video, key);
         }
 
         Pending created = new Pending();
@@ -152,6 +177,21 @@ public final class YtDlpStreamResolver implements StreamResolver {
         }
         return "b[height<=" + maxHeight + "][ext=mp4]/b[height<=" + maxHeight + "]"
                 + "/bv*[height<=" + maxHeight + "][ext=mp4]+ba[ext=m4a]/bv*[height<=" + maxHeight + "]+ba/b";
+    }
+
+    /**
+     * Seletor do endereço alternativo: o MESMO formato (mesma altura e mesma
+     * estrutura — arquivo único ou DASH) em outro contêiner/codec. É o que o
+     * relay usa se o servidor recusar o endereço principal.
+     */
+    static String alternateSelector(int maxHeight, boolean compatible) {
+        if (compatible) {
+            return "b[ext=webm][height<=" + maxHeight + "]"
+                    + "/b[ext=mp4][height<=" + maxHeight + "][vcodec!=avc1]"
+                    + "/b[height<=" + maxHeight + "][ext=mp4]";
+        }
+        return "bv*[height<=" + maxHeight + "][ext=webm]+ba[ext=webm]"
+                + "/bv*[height<=" + maxHeight + "][ext=mp4]+ba[ext=m4a]";
     }
 
     /**
@@ -200,6 +240,64 @@ public final class YtDlpStreamResolver implements StreamResolver {
         // Prioriza um único arquivo MP4 progressivo (áudio + vídeo): abre muito
         // mais rápido do que baixar vídeo e áudio em conexões separadas.
         String format = formatSelector(maxHeight, compatible);
+        String altFormat = alternateSelector(maxHeight, compatible);
+        long startedAt = System.nanoTime();
+
+        // O endereço alternativo é pedido em paralelo: não atrasa o principal e
+        // só é esperado um instante depois que o principal já respondeu.
+        CompletableFuture<List<String>> altFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                return runFormat(video, altFormat, cancelled);
+            } catch (RuntimeException e) {
+                return List.<String>of();
+            }
+        }, PARALLEL);
+
+        List<String> urls = runFormat(video, format, cancelled);
+        if (urls.isEmpty()) {
+            altFuture.cancel(true);
+            throw new StreamResolutionException("Não foi possível obter um link de vídeo para “" + video.title + "”.");
+        }
+        String mediaUrl = urls.get(0);
+        String audioUrl = urls.size() > 1 ? urls.get(1) : null;
+        long totalBytes = contentLength(mediaUrl);
+
+        List<String> mediaAlt = new ArrayList<>();
+        List<String> audioAlt = new ArrayList<>();
+        List<String> altUrls = List.of();
+        try {
+            // A espera pelo alternativo é contada do INÍCIO da resolução (ele já
+            // roda em paralelo com o principal): o tempo total não passa do
+            // principal + o que sobrou da janela.
+            long left = ALTERNATE_GRACE_MS - (System.nanoTime() - startedAt) / 1_000_000;
+            altUrls = altFuture.get(Math.max(0, left), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            altFuture.cancel(true);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            altFuture.cancel(true);
+        } catch (ExecutionException e) {
+            // sem alternativos: segue com o principal
+        }
+        // Só aproveita o alternativo se a estrutura for a mesma (arquivo único
+        // nos dois, ou DASH com vídeo + áudio nos dois) — misturar os dois
+        // perderia o áudio ou o duplicaria.
+        if (altUrls.size() == urls.size() && urls.size() <= 2) {
+            if (!altUrls.get(0).equals(mediaUrl)) {
+                mediaAlt.add(altUrls.get(0));
+            }
+            if (urls.size() > 1 && !altUrls.get(1).equals(audioUrl)) {
+                audioAlt.add(altUrls.get(1));
+            }
+        }
+        CachedUrls entry = new CachedUrls(mediaUrl, audioUrl, totalBytes, System.currentTimeMillis(),
+                List.copyOf(mediaAlt), List.copyOf(audioAlt));
+        cache.put(key, entry);
+        return entry.toStream(video, key);
+    }
+
+    /** Roda {@code yt-dlp -f <format> -g} e devolve as URLs (1 = arquivo único; 2 = vídeo e áudio DASH). */
+    private List<String> runFormat(Video video, String format, BooleanSupplier cancelled) {
         List<String> args = new ArrayList<>();
         args.add("-f");
         args.add(format);
@@ -232,18 +330,10 @@ public final class YtDlpStreamResolver implements StreamResolver {
                 throw new StreamResolutionException(YtDlp.friendlyError(raw));
             }
         }
-        List<String> urls = result.stdout().lines()
+        return result.stdout().lines()
                 .map(String::trim)
                 .filter(line -> line.startsWith("http://") || line.startsWith("https://"))
                 .toList();
-        if (urls.isEmpty()) {
-            throw new StreamResolutionException("Não foi possível obter um link de vídeo para “" + video.title + "”.");
-        }
-        String mediaUrl = urls.get(0);
-        String audioUrl = urls.size() > 1 ? urls.get(1) : null;
-        long totalBytes = contentLength(mediaUrl);
-        cache.put(key, new CachedUrls(mediaUrl, audioUrl, totalBytes, System.currentTimeMillis()));
-        return ResolvedStream.remote(mediaUrl, audioUrl, video.title, totalBytes);
     }
 
     private ProcessResult runResolve(List<String> baseArgs, List<String> auth, String url, BooleanSupplier cancelled) {

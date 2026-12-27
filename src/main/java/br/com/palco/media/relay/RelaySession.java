@@ -89,6 +89,20 @@ public final class RelaySession implements AutoCloseable {
         return Math.max(0, t);
     }
 
+    /**
+     * Velocidade de download medida na faixa de vídeo (bytes/s). Usada pela
+     * qualidade adaptativa: se a rede não entrega o suficiente para o tempo
+     * real do vídeo, o show desce para uma qualidade menor mantendo a posição.
+     */
+    public double videoSpeedBps() {
+        return video.speedBps();
+    }
+
+    /** Bytes de vídeo já baixados à frente do ponto entregue ao VLC (buffer à frente). */
+    public long videoAheadBytes() {
+        return video.aheadBytes();
+    }
+
     /** Primeiro erro fatal do upstream (link recusado, conexão perdida), ou {@code null}. */
     public String error() {
         String e = video.error();

@@ -9,6 +9,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -27,7 +28,8 @@ import java.util.stream.Stream;
  * download no ponto pedido.</p>
  *
  * <p>O cache de cada faixa fica em {@code <appHome>/tmp/relay} e é apagado ao
- * abrir e ao fechar o app (e ao fechar cada sessão).</p>
+ * abrir e ao fechar o app (e ao fechar cada sessão). A pré-carga do próximo
+ * item da fila fica em {@code <appHome>/tmp/prefetch} (ver {@link PrefetchCache}).</p>
  */
 public final class MediaRelay implements AutoCloseable {
     /** User-Agent de navegador usado nas requisições ao servidor de vídeo do YouTube. */
@@ -39,6 +41,7 @@ public final class MediaRelay implements AutoCloseable {
     private final Path dir;
     private final HttpServer server;
     private final ExecutorService executor;
+    private final PrefetchCache prefetch;
     private final Map<String, RelaySession> sessions = new ConcurrentHashMap<>();
     private final AtomicLong seq = new AtomicLong();
     private final int port;
@@ -47,6 +50,7 @@ public final class MediaRelay implements AutoCloseable {
         this.dir = tmpDir.resolve("relay");
         Files.createDirectories(dir);
         cleanDir(dir);
+        this.prefetch = new PrefetchCache(tmpDir);
         this.server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         this.server.createContext("/r/", this::handle);
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -59,26 +63,56 @@ public final class MediaRelay implements AutoCloseable {
         return port;
     }
 
+    /** Pré-carga do próximo item da fila (primeiros bytes já em disco). */
+    public PrefetchCache prefetch() {
+        return prefetch;
+    }
+
     /**
      * Abre uma sessão para um stream remoto. Devolve imediatamente; o download
      * começa em segundo plano e o VLC pode abrir as URLs na hora (o relay
      * segura a resposta até os bytes chegarem).
      */
     public RelaySession open(ResolvedStream stream) {
+        return open(stream, null);
+    }
+
+    /**
+     * Igual a {@link #open(ResolvedStream)}, mas com {@code recovery}: quando o
+     * servidor recusar o link no meio da reprodução (URL expirada), as faixas
+     * pedem endereços novos ao recovery e continuam do mesmo ponto.
+     */
+    public RelaySession open(ResolvedStream stream, TrackRecovery recovery) {
         if (stream == null || stream.local() || stream.mediaUrl() == null || stream.mediaUrl().isBlank()) {
             throw new IllegalArgumentException("stream remoto esperado");
+        }
+        List<String> videoUrls = RelayTrack.candidatesFor(stream, false);
+        if (videoUrls.isEmpty()) {
+            throw new IllegalArgumentException("stream remoto sem endereço de vídeo");
+        }
+        List<String> audioUrls = stream.hasAudio() ? RelayTrack.candidatesFor(stream, true) : List.of();
+        String cacheKey = stream.cacheKey();
+        Path seedVideo = null;
+        Path seedAudio = null;
+        if (cacheKey != null) {
+            // Aproveita os primeiros bytes que já foram baixados enquanto o item
+            // anterior tocava (pré-carga do próximo item da fila).
+            seedVideo = prefetch.take(cacheKey + "|v", stream.totalBytes());
+            if (!audioUrls.isEmpty()) {
+                seedAudio = prefetch.take(cacheKey + "|a", stream.totalBytes());
+            }
         }
         String id = Long.toString(seq.incrementAndGet(), 36);
         String prefix = "http://127.0.0.1:" + port + "/r/" + id + "/";
         RelayTrack video = null;
         try {
-            video = new RelayTrack("vídeo", stream.mediaUrl(), BROWSER_USER_AGENT, YOUTUBE_REFERRER,
-                    dir.resolve(id + "-v.bin"));
+            video = new RelayTrack("vídeo", false, videoUrls, BROWSER_USER_AGENT, YOUTUBE_REFERRER,
+                    dir.resolve(id + "-v.bin"), recovery, seedVideo, stream.totalBytes());
             RelayTrack audio = null;
-            if (stream.audioUrl() != null && !stream.audioUrl().isBlank()) {
+            if (!audioUrls.isEmpty()) {
                 try {
-                    audio = new RelayTrack("áudio", stream.audioUrl(), BROWSER_USER_AGENT, YOUTUBE_REFERRER,
-                            dir.resolve(id + "-a.bin"));
+                    audio = new RelayTrack("áudio", true, audioUrls, BROWSER_USER_AGENT, YOUTUBE_REFERRER,
+                            dir.resolve(id + "-a.bin"), recovery, seedAudio, 0);
                 } catch (IOException e) {
                     video.close();
                     throw e;
@@ -92,7 +126,19 @@ public final class MediaRelay implements AutoCloseable {
             if (video != null) {
                 video.close();
             }
+            discard(seedVideo);
+            discard(seedAudio);
             throw new IllegalStateException("Não foi possível abrir o buffer local: " + e.getMessage(), e);
+        }
+    }
+
+    private static void discard(Path seed) {
+        if (seed == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(seed);
+        } catch (IOException ignored) {
         }
     }
 
@@ -147,6 +193,7 @@ public final class MediaRelay implements AutoCloseable {
         sessions.clear();
         server.stop(0);
         executor.shutdownNow();
+        prefetch.close();
         cleanDir(dir);
     }
 }
