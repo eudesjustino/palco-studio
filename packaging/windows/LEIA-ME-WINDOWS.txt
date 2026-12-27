@@ -56,11 +56,21 @@ TELA DO SHOW
   redimensionavel, que reassume a tela cheia e o topo logo depois de
   abrir e ao receber o foco). Sem botoes, barras ou cursor. Abre so
   quando um video e tocado e so e controlada pela tela do operador.
+- A tecla Esc NAO encerra o show nem tira a tela do modo tela cheia: o
+  talao ignora o Esc e, se o Windows tentar sair da tela cheia, ele volta
+  na hora. Para encerrar, use o botao "Encerrar show" na aba Ao vivo.
+- Operador e show no MESMO monitor: o talao fica na frente. Use Alt+Tab
+  para ir a janela do operador (pausar, avancar, volume, Encerrar show)
+  e Alt+Tab de novo para voltar ao talao; o show continua tocando.
 
 REPRODUCAO
-- Player VLC (vlcj) embutido nas duas telas. Online por padrao; video
-  ja baixado toca do arquivo local; arquivo do computador toca direto do
-  disco.
+- Player VLC (vlcj). Online por padrao; se o video ja foi baixado, toca
+  do arquivo local (vale para a previa e para o show); arquivo do
+  computador toca direto do disco.
+- Imagem sem "quadriculado": todo video (show, Ao vivo, previa e, no
+  modo reserva, o espelho) passa por tres buffers em rodizio - um na
+  tela, um pronto e um que o VLC esta escrevendo -, entao o VLC nunca
+  sobrescreve o quadro que a interface ainda esta desenhando.
 - Tocar na previa ou no show e SEMPRE online (em tempo real), mas quem
   fala com o YouTube e o Palco, nao o VLC: cada stream (video e, no DASH,
   o audio) e baixado pelo app para um buffer local (tmp\relay) e o VLC le
@@ -196,6 +206,8 @@ modal sobre a tela do operador, com:
     quiser (somente dentro do trecho carregado);
   - volume da previa e botao "Tocar no Show" (envia o video ao telao
     continuando do ponto em que a previa esta e fecha a previa).
+Depois de "Parar", o botao de play volta a tocar o mesmo video do
+inicio (nao precisa escolher de novo na Fila).
 Fechar o modal (X, tecla Esc ou clique fora) para a previa. A tela do
 show nao e afetada.
 
@@ -311,7 +323,8 @@ Problemas comuns
   sempre no topo" marcado. Com "Tela do show" no mesmo monitor da tela
   do operador, o Palco nao forca o show por cima do operador (para o
   operador continuar no comando); em monitores diferentes o show fica
-  sempre no topo.
+  sempre no topo. Com o show no mesmo monitor, use Alt+Tab para ir a
+  janela do operador e voltar ao talao.
 - A tela do show abriu no monitor errado: em Administracao escolha o
   monitor correto para "Tela do show", clique em "Atualizar monitores"
   e salve. Com apenas um monitor, a tela do show abre em tela cheia

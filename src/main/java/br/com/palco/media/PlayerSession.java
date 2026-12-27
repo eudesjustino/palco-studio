@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Encapsula um EmbeddedMediaPlayer do VLCJ e expõe uma API pequena e segura
@@ -90,6 +91,12 @@ public final class PlayerSession {
      * um minuto. Por isso eles rodam sempre aqui, em ordem, fora da interface.
      */
     private final ExecutorService control;
+    /**
+     * Fila única de parada/liberação. O VLC não pode receber stop e release ao
+     * mesmo tempo, de duas threads diferentes: isso deixava o player (e a
+     * instância do VLC) num estado ruim em que nenhum vídeo seguinte tocava.
+     */
+    private final ExecutorService closer;
 
     public PlayerSession(VlcEngine engine, ImageView imageView, String name, Listener listener) {
         this(engine, imageView, name, false, listener);
@@ -104,7 +111,12 @@ public final class PlayerSession {
      * sink compartilhado ({@link LiveFrames}) em vez de uma ImageView própria.
      */
     public PlayerSession(VlcEngine engine, LiveFrames frames, String name, Listener listener) {
-        this(name, false, listener, engine.newFramePlayer(frames));
+        this(engine, frames, name, false, listener);
+    }
+
+    /** Player "quadro a quadro" sem áudio (espelho da tela "Ao vivo"). */
+    public PlayerSession(VlcEngine engine, LiveFrames frames, String name, boolean silent, Listener listener) {
+        this(name, silent, listener, engine.newFramePlayer(frames));
     }
 
     private PlayerSession(String name, boolean silent, Listener listener, EmbeddedMediaPlayer player) {
@@ -113,6 +125,8 @@ public final class PlayerSession {
         this.silent = silent;
         this.control = Executors.newSingleThreadExecutor(
                 r -> Thread.ofVirtual().name("palco-vlc-ctl-" + name).unstarted(r));
+        this.closer = Executors.newSingleThreadExecutor(
+                r -> Thread.ofVirtual().name("palco-vlc-close-" + name).unstarted(r));
         this.player = player;
         this.player.events().addMediaPlayerEventListener(new MediaPlayerEventAdapter() {
             @Override
@@ -369,12 +383,15 @@ public final class PlayerSession {
         if (released) {
             return;
         }
-        Thread.ofVirtual().name("palco-vlc-stop-" + name).start(() -> {
-            try {
-                player.controls().stop();
-            } catch (RuntimeException ignored) {
-            }
-        });
+        try {
+            closer.execute(() -> {
+                try {
+                    player.controls().stop();
+                } catch (RuntimeException ignored) {
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
     }
 
     public void seek(long millis) {
@@ -475,6 +492,7 @@ public final class PlayerSession {
             player.release();
         } catch (RuntimeException ignored) {
         }
+        closer.shutdownNow();
     }
 
     /**
@@ -490,10 +508,18 @@ public final class PlayerSession {
         released = true;
         control.shutdownNow();
         return Thread.ofVirtual().name("palco-vlc-release-" + name).start(() -> {
+            // O stop (e o que já tiver sido pedido por stopAsync) roda primeiro,
+            // na fila única; só depois o player é liberado.
             try {
-                player.controls().stop();
-            } catch (RuntimeException ignored) {
+                closer.submit(() -> {
+                    try {
+                        player.controls().stop();
+                    } catch (RuntimeException ignored) {
+                    }
+                }).get(15, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
             }
+            closer.shutdown();
             try {
                 player.release();
             } catch (RuntimeException ignored) {

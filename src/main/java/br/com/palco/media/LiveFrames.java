@@ -20,7 +20,15 @@ import java.util.concurrent.atomic.AtomicLong;
  * <p>A mesma imagem é desenhada na tela do show e na aba "Ao vivo" — as duas
  * mostram exatamente o mesmo quadro, no mesmo instante, sem um segundo player
  * nem uma segunda decodificação. Quando o vídeo muda de tamanho (início da
- * reprodução ou troca de resolução) uma nova imagem é criada e publicada.</p>
+ * reprodução ou troca de resolução) um novo conjunto de imagens é criado e
+ * publicado.</p>
+ *
+ * <p><b>Três buffers em rodízio:</b> o JavaFX lê a imagem de forma assíncrona
+ * (no Windows, direto na GPU), então o VLC nunca escreve no buffer que está na
+ * tela nem no que acabou de ser entregue à interface: cada quadro do VLC vai
+ * para o terceiro buffer e só é publicado depois que o anterior saiu da tela.
+ * Sem isso, o quadro seguinte sobrescrevia os pixels que o JavaFX ainda estava
+ * lendo e o vídeo aparecia "quadriculado" (pedaços de dois quadros misturados).</p>
  *
  * <p>Os métodos públicos são seguros para chamar de qualquer thread; o que
  * mexe em imagem JavaFX é sempre despachado para a thread da interface.</p>
@@ -28,6 +36,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class LiveFrames {
     /** 4 bytes por pixel (B, G, R, A). */
     static final int BYTES_PER_PIXEL = 4;
+    /** Buffers por quadro: um na tela, um pronto para ir à tela, um recebendo o quadro do VLC. */
+    static final int BUFFERS = 3;
 
     private final ReadOnlyObjectWrapper<WritableImage> image = new ReadOnlyObjectWrapper<>(this, "image", null);
     private final AtomicLong frameCount = new AtomicLong();
@@ -50,7 +60,7 @@ public final class LiveFrames {
 
     /**
      * Recebe um quadro do VLC (thread do vout). Copia os pixels visíveis para
-     * o buffer nativo do quadro atual e agenda a atualização da imagem na
+     * o buffer de trás do quadro atual e agenda a atualização da imagem na
      * thread da interface (no máximo uma atualização pendente por vez: se a
      * interface estiver ocupada, os quadros intermediários são pulados e a
      * imagem mostra sempre o quadro mais recente).
@@ -74,16 +84,10 @@ public final class LiveFrames {
         if (frame == null || frame.width != width || frame.height != height) {
             frame = new Frame(width, height);
             current = frame;
-            publish(frame);
         }
-        copyFrame(source, frame.width, frame.height, srcPitch, frame.buffer, frame.width * BYTES_PER_PIXEL);
+        frame.write(source, srcPitch);
         frameCount.incrementAndGet();
         scheduleUpdate(frame);
-    }
-
-    private void publish(Frame frame) {
-        WritableImage created = frame.image;
-        runOnFx(() -> image.set(created));
     }
 
     private void scheduleUpdate(Frame frame) {
@@ -92,13 +96,20 @@ public final class LiveFrames {
         }
         runOnFx(() -> {
             dirtyPending.set(false);
-            frame.markDirty();
+            if (current != frame) {
+                // A imagem foi limpa (fim do show, erro) ou o vídeo mudou de tamanho.
+                return;
+            }
+            WritableImage next = frame.publish();
+            if (next != null) {
+                image.set(next);
+            }
         });
     }
 
     /**
      * Apaga a imagem exibida (fim da reprodução, parada do show, erro). O
-     * próximo quadro publicado volta a criar a imagem do zero.
+     * próximo quadro publicado volta a criar as imagens do zero.
      */
     public void clear() {
         if (Platform.isFxApplicationThread()) {
@@ -155,27 +166,108 @@ public final class LiveFrames {
         }
     }
 
-    /** Quadro na memória: buffer nativo BGRA + imagem JavaFX ligada a ele. */
+    /**
+     * Rodízio dos buffers de um quadro. O VLC escreve sempre num buffer que
+     * não está na tela nem pronto para ir à tela; a interface promove o
+     * último quadro pronto. Com três buffers, o buffer que o VLC vai escrever
+     * foi exibido há pelo menos dois quadros — o JavaFX já terminou de lê-lo.
+     * Não usa JavaFX: pode ser testado sem o toolkit.
+     */
+    static final class Ring {
+        private final int size;
+        private int writeIndex;
+        private int readyIndex = -1;
+        private int displayIndex = -1;
+
+        Ring(int size) {
+            if (size < 3) {
+                throw new IllegalArgumentException("o rodízio precisa de pelo menos 3 buffers");
+            }
+            this.size = size;
+        }
+
+        /** Buffer onde o próximo quadro será escrito (nunca o exibido nem o pronto). */
+        int beginWrite() {
+            return writeIndex;
+        }
+
+        /** O buffer escrito agora está pronto para exibição; escolhe o próximo para escrita. */
+        void endWrite(int slot) {
+            readyIndex = slot;
+            writeIndex = nextFree();
+        }
+
+        /** Promove o quadro pronto a exibido e devolve o índice, ou -1 se não há quadro novo. */
+        int takeReady() {
+            if (readyIndex < 0 || readyIndex == displayIndex) {
+                return -1;
+            }
+            displayIndex = readyIndex;
+            readyIndex = -1;
+            if (writeIndex == displayIndex) {
+                writeIndex = nextFree();
+            }
+            return displayIndex;
+        }
+
+        int displayIndex() {
+            return displayIndex;
+        }
+
+        private int nextFree() {
+            for (int i = 0; i < size; i++) {
+                if (i != readyIndex && i != displayIndex) {
+                    return i;
+                }
+            }
+            return writeIndex;
+        }
+    }
+
+    /** Quadro na memória: três buffers nativos BGRA, cada um com a sua imagem JavaFX. */
     private static final class Frame {
         final int width;
         final int height;
-        final ByteBuffer buffer;
-        final PixelBuffer<ByteBuffer> pixelBuffer;
-        final WritableImage image;
+        private final ByteBuffer[] buffers = new ByteBuffer[BUFFERS];
+        private final PixelBuffer<ByteBuffer>[] pixelBuffers;
+        private final WritableImage[] images;
+        private final Ring ring = new Ring(BUFFERS);
+        private final Object lock = new Object();
 
+        @SuppressWarnings("unchecked")
         Frame(int width, int height) {
             this.width = width;
             this.height = height;
-            this.buffer = ByteBuffer.allocateDirect(width * height * BYTES_PER_PIXEL);
-            this.pixelBuffer = new PixelBuffer<>(width, height, buffer, PixelFormat.getByteBgraPreInstance());
-            this.image = new WritableImage(pixelBuffer);
+            this.pixelBuffers = new PixelBuffer[BUFFERS];
+            this.images = new WritableImage[BUFFERS];
+            for (int i = 0; i < BUFFERS; i++) {
+                buffers[i] = ByteBuffer.allocateDirect(width * height * BYTES_PER_PIXEL);
+                pixelBuffers[i] = new PixelBuffer<>(width, height, buffers[i], PixelFormat.getByteBgraPreInstance());
+                images[i] = new WritableImage(pixelBuffers[i]);
+            }
         }
 
-        /** Avisa o JavaFX que o buffer mudou (precisa rodar na thread da interface). */
-        void markDirty() {
-            try {
-                pixelBuffer.updateBuffer(pb -> null);
-            } catch (RuntimeException ignored) {
+        /** Thread do VLC: copia o quadro para o buffer que não está na tela. */
+        void write(ByteBuffer source, int srcPitch) {
+            synchronized (lock) {
+                int slot = ring.beginWrite();
+                copyFrame(source, width, height, srcPitch, buffers[slot], width * BYTES_PER_PIXEL);
+                ring.endWrite(slot);
+            }
+        }
+
+        /** Thread da interface: passa a mostrar o quadro mais recente (null se não há novo). */
+        WritableImage publish() {
+            synchronized (lock) {
+                int slot = ring.takeReady();
+                if (slot < 0) {
+                    return null;
+                }
+                try {
+                    pixelBuffers[slot].updateBuffer(pb -> null);
+                } catch (RuntimeException ignored) {
+                }
+                return images[slot];
             }
         }
     }

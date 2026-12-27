@@ -4,10 +4,16 @@ import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 
+import java.util.HashSet;
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/** Cópia dos quadros RV32 (BGRA) do VLC para o buffer nativo do LiveFrames. */
+/** Cópia dos quadros RV32 (BGRA) do VLC para o buffer nativo do LiveFrames e o rodízio dos buffers. */
 class LiveFramesTest {
 
     private static byte[] bytes(ByteBuffer buffer, int length) {
@@ -103,5 +109,55 @@ class LiveFramesTest {
         for (int i = 8; i < out.length; i++) {
             assertEquals(0, out[i]);
         }
+    }
+
+    @Test
+    void rodizioNuncaEscreveNoBufferExibidoNemNoPronto() {
+        // O JavaFX lê a imagem de forma assíncrona: o buffer que está na tela (e o
+        // que acabou de ser entregue) não pode receber o quadro seguinte do VLC,
+        // senão o vídeo aparece quadriculado (pedaços de dois quadros misturados).
+        LiveFrames.Ring ring = new LiveFrames.Ring(LiveFrames.BUFFERS);
+        int shown = -1;
+        int ready = -1;
+        Set<Integer> used = new HashSet<>();
+        for (int i = 0; i < 60; i++) {
+            int slot = ring.beginWrite();
+            assertTrue(slot >= 0 && slot < LiveFrames.BUFFERS, "índice de buffer válido");
+            assertNotEquals(shown, slot, "não escreve no buffer exibido (quadro " + i + ")");
+            assertNotEquals(ready, slot, "não escreve no buffer pronto (quadro " + i + ")");
+            ring.endWrite(slot);
+            ready = slot;
+            used.add(slot);
+            if (i % 2 == 0) {
+                // A interface nem sempre pega todo quadro (coalescência): às vezes
+                // o quadro pronto é substituído por um mais novo.
+                assertEquals(ready, ring.takeReady(), "entrega o quadro mais recente");
+                shown = ready;
+                ready = -1;
+                assertEquals(shown, ring.displayIndex());
+            }
+        }
+        assertEquals(LiveFrames.BUFFERS, used.size(), "os três buffers são usados");
+        assertEquals(ready, ring.takeReady(), "o último quadro pronto é entregue");
+        assertEquals(-1, ring.takeReady(), "sem quadro novo não há o que exibir");
+    }
+
+    @Test
+    void rodizioAlternaOsTresBuffersQuandoTodoQuadroEhExibido() {
+        LiveFrames.Ring ring = new LiveFrames.Ring(LiveFrames.BUFFERS);
+        int[] order = new int[6];
+        for (int i = 0; i < order.length; i++) {
+            int slot = ring.beginWrite();
+            ring.endWrite(slot);
+            order[i] = ring.takeReady();
+        }
+        for (int i = 0; i < order.length; i++) {
+            assertEquals(i % LiveFrames.BUFFERS, order[i], "posição " + i);
+        }
+    }
+
+    @Test
+    void rodizioExigeTresBuffers() {
+        assertThrows(IllegalArgumentException.class, () -> new LiveFrames.Ring(2));
     }
 }

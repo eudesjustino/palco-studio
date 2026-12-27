@@ -5,7 +5,9 @@ import br.com.palco.domain.Video;
 import br.com.palco.util.Formatters;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
+import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.LongProperty;
+import javafx.beans.property.SimpleBooleanProperty;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Button;
@@ -39,10 +41,24 @@ public final class PreviewModal extends VBox {
     private final Slider previewVolume = new Slider(0, 100, 60);
     private Button previewPlayButton;
     private Button sendToShowButton;
+    /** Último vídeo que passou pela prévia: depois de "Parar", o play toca ele de novo. */
+    private Video lastVideo;
+    private final BooleanProperty canRestart = new SimpleBooleanProperty(false);
 
     public PreviewModal(AppContext ctx, MainWindow host) {
         this.ctx = ctx;
         this.host = host;
+        Video initial = ctx.playback.previewVideoProperty().get();
+        if (initial != null) {
+            lastVideo = initial;
+            canRestart.set(true);
+        }
+        ctx.playback.previewVideoProperty().addListener((obs, old, value) -> {
+            if (value != null) {
+                lastVideo = value;
+                canRestart.set(true);
+            }
+        });
         getStyleClass().add("dialog-root");
         setSpacing(12);
         setPrefWidth(800);
@@ -99,8 +115,15 @@ public final class PreviewModal extends VBox {
         emptyIcon.setMaxSize(58, 58);
         Label emptyTitle = new Label("Nenhum vídeo na prévia");
         emptyTitle.getStyleClass().add("overlay-title");
+        emptyTitle.textProperty().bind(Bindings.createStringBinding(
+                () -> canRestart.get() ? "Prévia parada" : "Nenhum vídeo na prévia", canRestart));
         Label emptySubtitle = new Label("Escolha um vídeo na busca ou na fila e clique em Prévia.");
         emptySubtitle.getStyleClass().add("overlay-subtitle");
+        emptySubtitle.textProperty().bind(Bindings.createStringBinding(
+                () -> canRestart.get()
+                        ? "Clique em tocar para ver o mesmo vídeo de novo, ou feche e escolha outro."
+                        : "Escolha um vídeo na busca ou na fila e clique em Prévia.",
+                canRestart));
         emptySubtitle.setWrapText(true);
         emptySubtitle.setMaxWidth(340);
         emptySubtitle.setTextAlignment(javafx.scene.text.TextAlignment.CENTER);
@@ -119,12 +142,18 @@ public final class PreviewModal extends VBox {
         previewTitle.setWrapText(true);
         previewTitle.textProperty().bind(Bindings.createStringBinding(() -> {
             Video v = ctx.playback.previewVideoProperty().get();
+            if (v == null) {
+                v = lastVideo;
+            }
             return v == null ? "Nenhum vídeo selecionado" : v.displayTitle();
-        }, ctx.playback.previewVideoProperty(), ctx.playlist.items()));
+        }, ctx.playback.previewVideoProperty(), ctx.playlist.items(), canRestart));
         previewMeta.getStyleClass().add("now-meta");
         previewMeta.setWrapText(true);
         previewMeta.textProperty().bind(Bindings.createStringBinding(() -> {
             Video v = ctx.playback.previewVideoProperty().get();
+            if (v == null) {
+                v = lastVideo;
+            }
             if (v == null) {
                 return "A prévia toca somente na tela do operador";
             }
@@ -132,7 +161,7 @@ public final class PreviewModal extends VBox {
             String duration = v.durationLabel();
             String base = channel + (duration.isBlank() ? "" : " · " + duration);
             return v.hasCustomLabel() ? "Vídeo original: " + v.title + " · " + base : base;
-        }, ctx.playback.previewVideoProperty(), ctx.playlist.items()));
+        }, ctx.playback.previewVideoProperty(), ctx.playlist.items(), canRestart));
 
         previewState.getStyleClass().add("state-label");
         previewState.textProperty().bind(Bindings.createStringBinding(() -> {
@@ -153,10 +182,20 @@ public final class PreviewModal extends VBox {
 
         // Controles
         previewPlayButton = Ui.iconButton("play", "Tocar / pausar prévia", "btn", "btn-primary", "btn-round", "btn-play-lg");
-        previewPlayButton.setOnAction(event -> ctx.playback.togglePreview());
+        previewPlayButton.setOnAction(event -> {
+            Video v = ctx.playback.previewVideoProperty().get();
+            if (v != null) {
+                ctx.playback.togglePreview();
+            } else if (lastVideo != null) {
+                // Depois de "Parar" a prévia fica vazia, mas o play volta a tocar
+                // o mesmo vídeo (do início), em vez de não fazer nada.
+                ctx.playback.playPreview(lastVideo);
+            }
+        });
         previewPlayButton.disableProperty().bind(Bindings.createBooleanBinding(
-                () -> ctx.playback.previewLoadingProperty().get() || ctx.playback.previewVideoProperty().get() == null,
-                ctx.playback.previewLoadingProperty(), ctx.playback.previewVideoProperty()));
+                () -> ctx.playback.previewLoadingProperty().get()
+                        || (ctx.playback.previewVideoProperty().get() == null && lastVideo == null),
+                ctx.playback.previewLoadingProperty(), ctx.playback.previewVideoProperty(), canRestart));
         ctx.playback.previewPlayingProperty().addListener((obs, old, value) -> updatePreviewPlayIcon());
         ctx.playback.previewLoadingProperty().addListener((obs, old, value) -> updatePreviewPlayIcon());
 
@@ -173,6 +212,9 @@ public final class PreviewModal extends VBox {
         sendToShowButton = Ui.button("Tocar no Show", "cast", "btn", "btn-soft", "btn-compact");
         sendToShowButton.setOnAction(event -> {
             Video v = ctx.playback.previewVideoProperty().get();
+            if (v == null) {
+                v = lastVideo; // prévia parada: o show começa do início
+            }
             if (v != null) {
                 // O telão continua do mesmo ponto que o operador está vendo na
                 // prévia (fica sincronizado com a prévia), em vez de voltar ao início.
@@ -180,7 +222,9 @@ public final class PreviewModal extends VBox {
                 host.hideModal();
             }
         });
-        sendToShowButton.disableProperty().bind(ctx.playback.previewVideoProperty().isNull());
+        sendToShowButton.disableProperty().bind(Bindings.createBooleanBinding(
+                () -> ctx.playback.previewVideoProperty().get() == null && lastVideo == null,
+                ctx.playback.previewVideoProperty(), canRestart));
         Ui.tooltip(sendToShowButton, "Enviar o vídeo da prévia para a tela do show, continuando do ponto em que a prévia está");
 
         HBox controls = new HBox(10, previewPlayButton, previewStop, Ui.hspacer(),

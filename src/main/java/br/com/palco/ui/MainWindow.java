@@ -1,6 +1,7 @@
 package br.com.palco.ui;
 
 import br.com.palco.AppContext;
+import br.com.palco.core.AppSettings;
 import br.com.palco.core.AppInfo;
 import br.com.palco.media.ShowWindow;
 import javafx.animation.FadeTransition;
@@ -539,6 +540,13 @@ public final class MainWindow {
      * servia para ativar a janela e o botão parecia precisar de dois cliques.
      */
     private void refocusOperator() {
+        AppSettings settings = ctx.settings();
+        if (settings != null && settings.operatorScreen == settings.showScreen) {
+            // Operador e show no mesmo monitor: o telão fica na frente (para
+            // operar, o operador alterna com Alt+Tab). Trazer a janela do
+            // operador para a frente aqui esconderia o show que acabou de abrir.
+            return;
+        }
         for (long delay : new long[]{120, 500, 1300}) {
             PauseTransition pause = new PauseTransition(Duration.millis(delay));
             pause.setOnFinished(event -> {

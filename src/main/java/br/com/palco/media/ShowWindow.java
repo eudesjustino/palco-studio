@@ -1,11 +1,14 @@
 package br.com.palco.media;
 
 import javafx.animation.PauseTransition;
+import javafx.application.Platform;
 import javafx.geometry.Rectangle2D;
 import javafx.scene.Cursor;
 import javafx.scene.Scene;
 import javafx.scene.image.ImageView;
+import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyCombination;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.StackPane;
 import javafx.scene.paint.Color;
 import javafx.stage.Screen;
@@ -31,6 +34,8 @@ public final class ShowWindow {
      * o operador não perder o acesso à janela do programa.
      */
     private boolean sameScreenAsOperator;
+    /** O telão está sendo encerrado pelo operador (não é o ESC que o tirou da tela cheia). */
+    private boolean closing;
 
     public ShowWindow() {
         this.imageView = new ImageView();
@@ -58,6 +63,29 @@ public final class ShowWindow {
                 raiseAboveTaskbar();
             }
         });
+        // O telão não tem teclado: ESC não encerra o show nem sai da tela cheia.
+        // As teclas são consumidas aqui para não chegarem ao tratamento de tela
+        // cheia do sistema; se por algum outro motivo o Windows tirar a tela
+        // cheia, ela é reafirmada na hora.
+        this.scene.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
+            if (event.getCode() == KeyCode.ESCAPE) {
+                event.consume();
+            }
+        });
+        this.scene.addEventFilter(KeyEvent.KEY_RELEASED, event -> {
+            if (event.getCode() == KeyCode.ESCAPE) {
+                event.consume();
+            }
+        });
+        this.stage.fullScreenProperty().addListener((obs, was, fullScreen) -> {
+            if (!fullScreen && !closing && stage.isShowing()) {
+                Platform.runLater(() -> {
+                    if (!closing && stage.isShowing() && !stage.isFullScreen()) {
+                        stage.setFullScreen(true);
+                    }
+                });
+            }
+        });
     }
 
     public ImageView imageView() {
@@ -77,6 +105,17 @@ public final class ShowWindow {
      * @param sameScreenAsOperator  operador e show estão no mesmo monitor
      */
     public void showOn(int screenIndex, boolean alwaysOnTop, boolean hideCursor, boolean sameScreenAsOperator) {
+        showOn(screenIndex, alwaysOnTop, hideCursor, sameScreenAsOperator, true);
+    }
+
+    /**
+     * @param bringToFront trazer o telão para a frente agora. No mesmo monitor o
+     *                     operador alterna com Alt+Tab: reafirmar o tamanho no
+     *                     meio da reprodução não pode roubar a frente da janela
+     *                     do operador (por isso a reabertura do vídeo usa false).
+     */
+    public void showOn(int screenIndex, boolean alwaysOnTop, boolean hideCursor, boolean sameScreenAsOperator,
+                       boolean bringToFront) {
         List<Screen> screens = Screen.getScreens();
         if (screens.isEmpty()) {
             return;
@@ -97,12 +136,15 @@ public final class ShowWindow {
 
         if (!stage.isShowing()) {
             stage.show();
+            bringToFront = true;
         }
         if (!stage.isFullScreen()) {
             stage.setFullScreen(true);
         }
         applyAlwaysOnTop();
-        stage.toFront();
+        if (bringToFront) {
+            stage.toFront();
+        }
 
         // O Windows leva alguns instantes para criar/assentar a janela em tela
         // cheia; sem reforçar, ela pode ficar com a altura da área útil (barra
@@ -136,8 +178,13 @@ public final class ShowWindow {
 
     public void hide() {
         if (stage.isShowing()) {
-            stage.setFullScreen(false);
-            stage.hide();
+            closing = true;
+            try {
+                stage.setFullScreen(false);
+                stage.hide();
+            } finally {
+                closing = false;
+            }
         }
     }
 
@@ -152,7 +199,13 @@ public final class ShowWindow {
     }
 
     private void applyAlwaysOnTop() {
-        stage.setAlwaysOnTop(shouldStayOnTop());
+        boolean top = shouldStayOnTop();
+        if (stage.isAlwaysOnTop() != top) {
+            // Só mexe quando precisa: no Windows, chamar setAlwaysOnTop(false) em
+            // quem já não está no topo traz a janela para a frente — no mesmo
+            // monitor isso jogava o telão por cima da janela do operador.
+            stage.setAlwaysOnTop(top);
+        }
     }
 
     private boolean shouldStayOnTop() {
@@ -179,9 +232,12 @@ public final class ShowWindow {
 
     public void close() {
         try {
+            closing = true;
             stage.setFullScreen(false);
             stage.close();
         } catch (RuntimeException ignored) {
+        } finally {
+            closing = false;
         }
     }
 }

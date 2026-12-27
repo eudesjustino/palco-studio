@@ -139,7 +139,6 @@ public final class PlaybackService {
     private int previewAttempt;
     private int showAttempt;
     /** Última tentativa cuja falha já foi tratada (o VLC repete eventos de erro). */
-    private int previewFailureAttempt = -1;
     private int showFailureAttempt = -1;
     private boolean showStreamLocal;
     private boolean showStreamFile;
@@ -167,6 +166,24 @@ public final class PlaybackService {
      * "Ao vivo". Sem segundo player e sem espelho.
      */
     private final LiveFrames liveFrames = new LiveFrames();
+    /**
+     * Sinks da prévia, do show no modo tradicional (reserva) e do espelho. Todos
+     * usam os três buffers em rodízio do {@link LiveFrames}: é o que impede o
+     * VLC de sobrescrever o quadro que o JavaFX ainda está desenhando (o vídeo
+     * "quadriculado" que a superfície de buffer único do vlcj causava).
+     */
+    private final LiveFrames previewFrames = new LiveFrames();
+    private final LiveFrames showFrames = new LiveFrames();
+    private final LiveFrames mirrorFrames = new LiveFrames();
+    /** A reprodução atual da prévia veio de um arquivo (baixado ou do computador). */
+    private boolean previewStreamLocal;
+    /** Reaberturas já feitas do arquivo local da prévia depois de um erro do VLC. */
+    private int previewLocalRetries;
+    /** Reaberturas já feitas do arquivo local do show depois de um erro do VLC. */
+    private int showLocalRetries;
+    /** Cada play() da prévia recebe um número; o primeiro erro de cada reprodução é tratado. */
+    private long previewMediaToken;
+    private long previewFailureToken = -1;
     /** Modo quadro a quadro ligado para o show atual (configuração + sem fallback). */
     private volatile boolean frameMode = true;
     /** O modo quadro a quadro já falhou nesta execução: usa o player tradicional. */
@@ -243,6 +260,23 @@ public final class PlaybackService {
             if (showWindow != null && showWindow.imageView() != null) {
                 showWindow.imageView().setImage(newImage);
             }
+            if (this.showMirrorImageView != null) {
+                this.showMirrorImageView.setImage(newImage);
+            }
+        });
+        // Prévia e espelho também usam os três buffers (nunca a superfície de
+        // buffer único do vlcj, que deixava o vídeo quadriculado).
+        previewFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
+            if (this.previewImageView != null) {
+                this.previewImageView.setImage(newImage);
+            }
+        });
+        showFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
+            if (!frameMode && showWindow != null && showWindow.imageView() != null) {
+                showWindow.imageView().setImage(newImage);
+            }
+        });
+        mirrorFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
             if (this.showMirrorImageView != null) {
                 this.showMirrorImageView.setImage(newImage);
             }
@@ -348,7 +382,7 @@ public final class PlaybackService {
 
     private PlayerSession newPreviewSession() {
         PlayerSession[] self = new PlayerSession[1];
-        PlayerSession session = new PlayerSession(vlcEngine, previewImageView, "preview",
+        PlayerSession session = new PlayerSession(vlcEngine, previewFrames, "preview",
                 guarded(() -> self[0] == previewSession, new PlayerSession.Listener() {
                 @Override
                 public void onPlaying() {
@@ -473,14 +507,14 @@ public final class PlaybackService {
         // única). Modo tradicional (reserva): o VLC desenha direto na ImageView do show.
         PlayerSession session = frameMode
                 ? new PlayerSession(vlcEngine, liveFrames, "show", listener)
-                : new PlayerSession(vlcEngine, showWindow.imageView(), "show", listener);
+                : new PlayerSession(vlcEngine, showFrames, "show", listener);
         self[0] = session;
         session.setMute(showMuted.get());
         return session;
     }
 
     private PlayerSession newMirrorSession() {
-        PlayerSession session = new PlayerSession(vlcEngine, showMirrorImageView, "mirror", true, new PlayerSession.Listener() {
+        PlayerSession session = new PlayerSession(vlcEngine, mirrorFrames, "mirror", true, new PlayerSession.Listener() {
                 @Override
                 public void onPlaying() {
                     Diag.log("play", "Espelho: começou a tocar");
@@ -673,7 +707,12 @@ public final class PlaybackService {
         previewBuffered.set(0);
         previewTotalBytes = 0;
         previewAttempt = 0;
-        previewFailureAttempt = -1;
+        previewLocalRetries = 0;
+        previewStreamLocal = false;
+        previewFrames.clear();
+        if (previewImageView != null) {
+            previewImageView.setImage(null);
+        }
         previewStatus.set("Preparando vídeo...");
         Diag.log("play", "Prévia: " + video.id + " — " + video.displayTitle());
         resetPreviewSession();
@@ -792,7 +831,8 @@ public final class PlaybackService {
             previewSession = newPreviewSession();
         }
         previewAttempt = attempt;
-        previewFailureAttempt = -1;
+        previewStreamLocal = stream.local();
+        previewMediaToken++;
         closeRelay(previewRelay);
         previewRelay = relay;
         long total = relay != null ? relay.totalBytes() : stream.totalBytes();
@@ -949,19 +989,42 @@ public final class PlaybackService {
         if (video == null) {
             return;
         }
-        if (previewFailureAttempt == previewAttempt) {
-            return; // já tratado: o VLC pode emitir mais de um erro para a mesma tentativa
+        if (previewFailureToken == previewMediaToken) {
+            return; // já tratado: o VLC pode emitir mais de um erro para a mesma reprodução
         }
-        previewFailureAttempt = previewAttempt;
+        previewFailureToken = previewMediaToken;
         stopPreviewWatch();
-        Diag.log("play", "Prévia " + video.id + ": tentativa " + previewAttempt + " falhou");
+        boolean local = previewStreamLocal;
+        Diag.log("play", "Prévia " + video.id + ": tentativa " + previewAttempt + " falhou ("
+                + (local ? "arquivo local" : "online") + ")");
         resolver.invalidate(video.id);
         // Player novo antes de tentar de novo: se o VLC ficou num estado ruim,
         // o mesmo player continuaria recusando o vídeo. O player novo só é
         // criado depois que este terminar de ser liberado.
         resetPreviewSession();
+        if (local) {
+            // Arquivo no disco: o VLC às vezes reporta erro passageiro ao abrir
+            // ou trocar de faixa. Reabre uma vez com player novo (não depende de
+            // internet) antes de avisar o operador.
+            if (previewLocalRetries < 1) {
+                previewLocalRetries++;
+                Diag.log("play", "Prévia " + video.id + ": reabrindo o arquivo local com um player novo");
+                previewLoading.set(true);
+                previewPlaying.set(false);
+                previewStatus.set("Reabrindo o arquivo...");
+                previewTime.set(0);
+                previewLength.set(0);
+                previewBuffered.set(0);
+                previewTotalBytes = 0;
+                previewBuffer.reset();
+                resolveAndPlayPreview(video, previewGen.get(), previewAttempt);
+                return;
+            }
+            handlePreviewError(previewFailureMessage(video, true));
+            return;
+        }
         if (!canRetryOnline(video)) {
-            handlePreviewError();
+            handlePreviewError(previewFailureMessage(video, true));
             return;
         }
         if (previewAttempt + 1 < MAX_ONLINE_ATTEMPTS) {
@@ -976,7 +1039,7 @@ public final class PlaybackService {
             resolveAndPlayPreview(video, previewGen.get(), previewAttempt + 1);
             return;
         }
-        handlePreviewError();
+        handlePreviewError(previewFailureMessage(video, false));
     }
 
     public void togglePreview() {
@@ -1029,6 +1092,11 @@ public final class PlaybackService {
         previewBuffered.set(0);
         previewTotalBytes = 0;
         previewBuffer.reset();
+        // Nada de quadro antigo parado atrás do aviso "Nenhum vídeo na prévia".
+        previewFrames.clear();
+        if (previewImageView != null) {
+            previewImageView.setImage(null);
+        }
     }
 
     public void setPreviewVolume(int volume) {
@@ -1037,12 +1105,27 @@ public final class PlaybackService {
         }
     }
 
-    private void handlePreviewError() {
-        stopPreview();
-        // O player que falhou é descartado para o próximo vídeo começar limpo.
+    private void handlePreviewError(String message) {
+        // Um único caminho de parada: solta o player (stop + release na mesma
+        // fila) e limpa o estado da prévia. Nada de stop e release em paralelo.
         resetPreviewSession();
-        onError.accept("Não foi possível reproduzir a prévia online. Verifique a conexão ou baixe o vídeo pela Fila "
-                + "para tocar do arquivo baixado.");
+        stopPreview();
+        onError.accept(message);
+    }
+
+    /** Mensagem de falha da prévia, conforme a origem que falhou (arquivo ou online). */
+    private static String previewFailureMessage(Video video, boolean local) {
+        String title = video == null || video.displayTitle() == null || video.displayTitle().isBlank()
+                ? "o vídeo" : "“" + video.displayTitle() + "”";
+        if (local) {
+            if (video != null && video.isLocalFile()) {
+                return "Não foi possível tocar o arquivo " + title + " na prévia. Confira se o arquivo ainda está no computador.";
+            }
+            return "Não foi possível tocar o arquivo baixado de " + title + " na prévia. Baixe o vídeo de novo pela Fila "
+                    + "ou remova o download e tente outra vez.";
+        }
+        return "Não foi possível reproduzir a prévia online. Verifique a conexão ou baixe o vídeo pela Fila "
+                + "para tocar do arquivo baixado.";
     }
 
     // ------------------------------------------------------------- tela do show
@@ -1112,6 +1195,7 @@ public final class PlaybackService {
         showFinishedHandled = false;
         showAttempt = 0;
         showSeekStart = false;
+        showLocalRetries = 0;
         showFailureAttempt = -1;
         Diag.log("play", "Show: " + video.id + " — " + video.displayTitle());
         showVideo.set(video);
@@ -1253,7 +1337,10 @@ public final class PlaybackService {
         showBuffered.set(0);
         try {
             boolean sameMonitor = s.operatorScreen == s.showScreen;
-            showWindow.showOn(s.showScreen, s.showAlwaysOnTop, s.showHideCursor, sameMonitor);
+            // false: o telão já está aberto; reafirmar a tela cheia aqui não pode
+            // trazer a janela de volta para a frente se o operador está usando
+            // o mesmo monitor e alternou para a janela do operador (Alt+Tab).
+            showWindow.showOn(s.showScreen, s.showAlwaysOnTop, s.showHideCursor, sameMonitor, false);
             if (showSession == null) {
                 showSession = newShowSession();
             }
@@ -1356,6 +1443,12 @@ public final class PlaybackService {
             retryShowInSeekMode(video, message);
             return;
         }
+        if (showStreamLocal && showLocalRetries < 1) {
+            // Arquivo no disco: o VLC às vezes reporta erro passageiro ao abrir.
+            // Reabre uma vez com player novo antes de desistir.
+            retryShowLocalFile(video, message);
+            return;
+        }
         if (nextAttempt < MAX_ONLINE_ATTEMPTS && canRetryOnline(video)) {
             showAttempt = nextAttempt;
             showSeekStart = false;
@@ -1385,6 +1478,8 @@ public final class PlaybackService {
     /** Apaga a imagem exibida no show e na aba "Ao vivo" (nos dois modos). */
     private void clearShowImages() {
         liveFrames.clear();
+        showFrames.clear();
+        mirrorFrames.clear();
         if (showWindow != null && showWindow.imageView() != null) {
             showWindow.imageView().setImage(null);
         }
@@ -1455,6 +1550,25 @@ public final class PlaybackService {
         showTotalBytes = 0;
         showBuffer.reset();
         showStatus.set("Iniciando do ponto da prévia...");
+        resetShowSessions();
+        resolveShow(video, gen, showAttempt);
+    }
+
+    /** Reabre o arquivo local do show com um player novo (mesma tentativa). */
+    private void retryShowLocalFile(Video video, String reason) {
+        Diag.log("play", "Show " + video.id + ": reabrindo o arquivo local com um player novo — " + reason);
+        showLocalRetries++;
+        showFailureAttempt = -1;
+        showFinishedHandled = false;
+        long gen = showGen.incrementAndGet();
+        showLoading.set(true);
+        showPlaying.set(false);
+        showTime.set(showStartMillis);
+        showLength.set(0);
+        showBuffered.set(0);
+        showTotalBytes = 0;
+        showBuffer.reset();
+        showStatus.set("Reabrindo o arquivo...");
         resetShowSessions();
         resolveShow(video, gen, showAttempt);
     }
@@ -1686,7 +1800,13 @@ public final class PlaybackService {
         if (!showActive.get()) {
             showVolume.set(s.showVolume);
             // Com o show parado, a próxima reprodução já segue a opção escolhida.
-            frameMode = s.showMirrorFrameExact && !frameFallback;
+            boolean wanted = s.showMirrorFrameExact && !frameFallback;
+            if (wanted != frameMode) {
+                frameMode = wanted;
+                // Cada modo tem o seu player (sink): descarta o antigo para o
+                // próximo show já nascer no modo escolhido.
+                releaseShowSessions();
+            }
         }
     }
 

@@ -18,8 +18,9 @@ faz hoje:
 - Busca estilo YouTube (InnerTube) com miniaturas e rolagem infinita; proxima
   pagina ja carregada; so videos (canais e playlists filtrados).
 - Previa em modal flutuante (play/pause, parar, volume, barra arrastavel so ate
-  o trecho carregado, "Tocar no Show" que continua do ponto da previa); fechar
-  com X, Esc ou clique fora.
+  o trecho carregado, "Tocar no Show" que continua do ponto da previa); depois
+  de "Parar", o play volta a tocar o mesmo video do inicio; fechar com X, Esc
+  ou clique fora.
 - Fila: adicionar por link do YouTube ou arquivo do computador, titulo
   personalizado, reordenar, remover/limpar (apaga o arquivo baixado), editar
   titulo, previa, tocar no show, copiar link, BAIXAR com barra e porcentagem
@@ -30,7 +31,9 @@ faz hoje:
   funcionar em algum video, o app passa sozinho para o modo tradicional (um
   segundo player em espelho, no mesmo ponto, que pausa junto e se realinha).
   Controles: pausar/continuar, anterior, proximo, barra, volume, "Encerrar
-  show" e "A seguir na fila".
+  show" e "A seguir na fila". A tela do show ignora o Esc (nao encerra nem sai
+  da tela cheia); com operador e show no mesmo monitor, use Alt+Tab para ir a
+  janela do operador e voltar ao talao.
 - Administracao: monitores, comportamento do show (inclui "Ao vivo quadro a
   quadro", ligado por padrao), qualidade, volume, resultados por pagina, plugin
   do navegador, yt-dlp (versao/atualizar), cookies do navegador, pasta de
