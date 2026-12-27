@@ -12,6 +12,8 @@ import br.com.palco.media.engine.mpv.MpvNative;
 import br.com.palco.media.engine.mpv.MpvPlayerSession;
 import br.com.palco.media.resilience.ContentWatchdog;
 import br.com.palco.media.resilience.StartDeadline;
+import br.com.palco.media.session.MediaSession;
+import br.com.palco.media.session.MediaState;
 import br.com.palco.media.relay.MediaRelay;
 import br.com.palco.media.relay.PrefetchCache;
 import br.com.palco.media.relay.RelaySession;
@@ -322,6 +324,18 @@ public final class PlaybackService {
     private boolean showCircuitOpen;
     /** Falha visível da prévia (texto do aviso na tela da prévia; vazio = nenhuma). */
     private final StringProperty previewError = new SimpleStringProperty("");
+    // ------------------------------------------------- Fase E: sessão de mídia única (máquina de estados)
+    /**
+     * Sessão de mídia da prévia e do show: um vídeo pedido, com a sua máquina
+     * de estados (RESOLVING → OPENING → PLAYING → … → ENDED/FAILED) e o
+     * histórico de transições que vai para o log estruturado. Quando o show
+     * assume o stream que a prévia está tocando, a MESMA sessão passa para a
+     * tela do show ({@link MediaSession#handoff}) — não há duas sessões para o
+     * mesmo vídeo e o mesmo buffer.
+     */
+    private final ObjectProperty<MediaSession> previewMedia = new SimpleObjectProperty<>();
+    private final ObjectProperty<MediaSession> showMedia = new SimpleObjectProperty<>();
+    private final AtomicLong mediaSessionSeq = new AtomicLong();
     private volatile long previewTotalBytes;
     private volatile long showTotalBytes;
     /** Relay local (criado sob demanda): baixa o stream e o entrega ao VLC por 127.0.0.1. */
@@ -626,6 +640,10 @@ public final class PlaybackService {
      */
     public void dismissShowFailure() {
         if (!showActive.get() && showWindow != null && showWindow.isShowing()) {
+            MediaSession failed = showMedia.get();
+            if (failed != null && failed.state() == MediaState.FAILED) {
+                failed.to(MediaState.ENDED, "aviso de falha fechado");
+            }
             showWindow.hide();
             showStatus.set("Tela do show fechada");
             Diag.log("play", "Tela do show fechada (aviso de falha)");
@@ -857,12 +875,16 @@ public final class PlaybackService {
                         previewPlaying.set(true);
                         previewLoading.set(false);
                         logPreviewStarted();
+                        mediaTo(previewMedia.get(), MediaState.PLAYING, "começou a tocar");
                     });
                 }
 
                 @Override
                 public void onPaused() {
-                    Platform.runLater(() -> previewPlaying.set(false));
+                    Platform.runLater(() -> {
+                        previewPlaying.set(false);
+                        mediaTo(previewMedia.get(), MediaState.PAUSED, "pausada pelo operador");
+                    });
                 }
 
                 @Override
@@ -879,6 +901,8 @@ public final class PlaybackService {
                         // escada de tentativas continuar em vez de ficar no aviso.
                         if (previewLoading.get()) {
                             handlePreviewFailure();
+                        } else {
+                            mediaEnd(previewMedia.get(), "fim do vídeo");
                         }
                     });
                 }
@@ -927,6 +951,7 @@ public final class PlaybackService {
                                 ? (showStreamFile ? "Reproduzindo do arquivo do computador" : "Reproduzindo do arquivo baixado")
                                 : "Reproduzindo online");
                         logShowStarted();
+                        mediaTo(showMedia.get(), MediaState.PLAYING, "começou a tocar");
                     });
                 }
 
@@ -936,6 +961,7 @@ public final class PlaybackService {
                         showPlaying.set(false);
                         if (showActive.get()) {
                             showStatus.set("Pausado");
+                            mediaTo(showMedia.get(), MediaState.PAUSED, "pausado pelo operador");
                         }
                     });
                 }
@@ -1326,6 +1352,8 @@ public final class PlaybackService {
         Diag.log("play", "Prévia: " + video.id + " — " + video.displayTitle());
         Diag.log("play", "Prévia " + video.id + ": qualidade inicial " + previewQualityHeight
                 + "p (máximo da Administração " + settings.get().maxHeight + "p; " + networkSummary() + ")");
+        mediaEnd(previewMedia.get(), "outro vídeo pedido na prévia");
+        previewMedia.set(openMediaSession("prévia", video));
         resetPreviewSession();
         resolveAndPlayPreview(video, gen, 0);
     }
@@ -1382,15 +1410,17 @@ public final class PlaybackService {
                     }
                     // Limpa a superfície e o título: não deixa o quadro do vídeo
                     // anterior aparecendo para o vídeo novo que falhou.
-                    stopPreview();
-                    resetPreviewSession();
-                    // Nunca o texto cru do yt-dlp na tela: o operador vê uma
-                    // mensagem clara (o motivo técnico fica no log).
                     boolean localVideo = video.isLocalFile()
                             || (downloadStore != null && downloadStore.isDownloaded(video.id));
-                    onError.accept(localVideo ? previewFailureMessage(video, true)
+                    // Nunca o texto cru do yt-dlp na tela: o operador vê uma
+                    // mensagem clara (o motivo técnico fica no log).
+                    String failure = localVideo ? previewFailureMessage(video, true)
                             : isFormatError(e) ? formatFailureMessage(video)
-                            : previewFailureMessage(video, false));
+                            : previewFailureMessage(video, false);
+                    mediaTo(previewMedia.get(), MediaState.FAILED, failure);
+                    stopPreview();
+                    resetPreviewSession();
+                    onError.accept(failure);
                 });
                 return;
             }
@@ -1538,6 +1568,8 @@ public final class PlaybackService {
         if (!ok) {
             handlePreviewFailure();
         } else {
+            mediaTo(previewMedia.get(), MediaState.OPENING, "player aberto — tentativa " + attempt
+                    + " (" + profileLabel(stream, relay) + ")");
             previewRefused = false;
             previewResumeMillis = 0;
             if (resumeAt > 0) {
@@ -1732,11 +1764,19 @@ public final class PlaybackService {
                     relay == null ? -1 : relay.downloadedBytes(), session.readBytes()));
             switch (v.action()) {
                 case NONE -> {
+                    // Voltou a tocar sozinho depois de um empurrão: sai de RECOVERING.
+                    MediaSession media = previewMedia.get();
+                    if (media != null && media.state() == MediaState.RECOVERING && !previewContentWatchdog.frozen()
+                            && session.isPlaying() && !session.isPaused()) {
+                        media.to(MediaState.PLAYING, "voltou a tocar depois do empurrão");
+                    }
                 }
                 case NUDGE -> {
                     long pos = previewTime.get();
                     Diag.log("play", "Prévia " + video.id + ": o vídeo parou (" + v.reason()
                             + ") — reposicionando o player em " + pos + " ms");
+                    mediaTo(previewMedia.get(), MediaState.RECOVERING, "congelou: " + v.reason()
+                            + " — reposicionando o player em " + pos + " ms");
                     previewContentWatchdog.onNudgeApplied();
                     seekPreview(pos);
                 }
@@ -1752,6 +1792,8 @@ public final class PlaybackService {
                     previewFreezeReopens++;
                     previewFroze = true;
                     Diag.log("play", "Prévia " + video.id + ": " + v.reason() + " — reabrindo o stream em " + pos + " ms");
+                    mediaTo(previewMedia.get(), MediaState.RECOVERING, "congelou: " + v.reason()
+                            + " — reabrindo o stream em " + pos + " ms");
                     previewResumeMillis = pos;
                     previewTime.set(pos);
                     previewFailureToken = -1;
@@ -1795,11 +1837,18 @@ public final class PlaybackService {
                     relay == null ? -1 : relay.downloadedBytes(), session.readBytes()));
             switch (v.action()) {
                 case NONE -> {
+                    MediaSession media = showMedia.get();
+                    if (media != null && media.state() == MediaState.RECOVERING && !showContentWatchdog.frozen()
+                            && session.isPlaying() && !session.isPaused()) {
+                        media.to(MediaState.PLAYING, "voltou a tocar depois do empurrão");
+                    }
                 }
                 case NUDGE -> {
                     long pos = showTime.get();
                     Diag.log("play", "Show " + video.id + ": o vídeo parou (" + v.reason()
                             + ") — reposicionando o player em " + pos + " ms");
+                    mediaTo(showMedia.get(), MediaState.RECOVERING, "congelou: " + v.reason()
+                            + " — reposicionando o player em " + pos + " ms");
                     showContentWatchdog.onNudgeApplied();
                     showSeek(pos);
                 }
@@ -1815,6 +1864,8 @@ public final class PlaybackService {
                     showFreezeReopens++;
                     showFroze = true;
                     Diag.log("play", "Show " + video.id + ": " + v.reason() + " — reabrindo o stream em " + pos + " ms");
+                    mediaTo(showMedia.get(), MediaState.RECOVERING, "congelou: " + v.reason()
+                            + " — reabrindo o stream em " + pos + " ms");
                     showStartMillis = Math.max(showStartMillis, pos);
                     showSeekStart = false;
                     showTime.set(showStartMillis);
@@ -2633,6 +2684,8 @@ public final class PlaybackService {
         resolver.invalidate(video.id);
         Diag.log("play", "Prévia " + video.id + ": tentativa " + previewAttempt + " falhou — " + why
                 + "; tentando de novo com " + plan.label());
+        mediaTo(previewMedia.get(), MediaState.RECOVERING, "tentativa " + previewAttempt + " falhou — " + why
+                + "; tentando de novo com " + plan.label());
         resetPreviewSession();
         previewLoading.set(true);
         previewPlaying.set(false);
@@ -2679,6 +2732,8 @@ public final class PlaybackService {
             if (previewLocalRetries < 1) {
                 previewLocalRetries++;
                 Diag.log("play", "Prévia " + video.id + ": reabrindo o arquivo local com um player novo");
+                mediaTo(previewMedia.get(), MediaState.RECOVERING,
+                        "arquivo local falhou — reabrindo com um player novo");
                 previewLoading.set(true);
                 previewPlaying.set(false);
                 previewStatus.set("Reabrindo o arquivo...");
@@ -2702,6 +2757,8 @@ public final class PlaybackService {
             long resumeAt = Math.max(previewStartPos, previewTime.get());
             previewResumeMillis = resumeAt;
             Diag.log("play", "Prévia " + video.id + ": trocando de formato e retomando de " + resumeAt + " ms");
+            mediaTo(previewMedia.get(), MediaState.RECOVERING, "tentativa " + previewAttempt
+                    + " falhou — trocando de formato e retomando de " + resumeAt + " ms");
             previewLoading.set(true);
             previewPlaying.set(false);
             previewStatus.set("Tentando outro formato de vídeo...");
@@ -2754,6 +2811,7 @@ public final class PlaybackService {
     }
 
     public void stopPreview() {
+        mediaEnd(previewMedia.get(), "prévia parada pelo operador");
         previewGen.incrementAndGet();
         stopPreviewWatch();
         stopPreviewDeadline();
@@ -2804,6 +2862,7 @@ public final class PlaybackService {
     private void handlePreviewError(String message) {
         // Um único caminho de parada: solta o player (stop + release na mesma
         // fila) e limpa o estado da prévia. Nada de stop e release em paralelo.
+        mediaTo(previewMedia.get(), MediaState.FAILED, message == null ? "falha na prévia" : message);
         resetPreviewSession();
         stopPreview();
         previewError.set(message == null ? "" : message);
@@ -2980,6 +3039,15 @@ public final class PlaybackService {
             Diag.log("play", "Show " + video.id + ": assumindo o stream da prévia — só a tela muda (qualidade "
                     + height + "p, plano de acesso " + planFor(showAccess).label() + ", "
                     + adopted.relay().describe() + ")");
+            // A sessão de mídia é a mesma da prévia: só a tela muda (handoff).
+            MediaSession carried = previewMedia.get();
+            if (carried != null && carried.isActive()) {
+                carried.handoff("show", "o show assumiu o stream da prévia — só a tela muda");
+                showMedia.set(carried);
+                previewMedia.set(null); // a sessão agora é do show
+            } else {
+                openShowMediaSession(video);
+            }
             executor.submit(() -> {
                 awaitReleases();
                 Platform.runLater(() -> {
@@ -2999,6 +3067,7 @@ public final class PlaybackService {
             });
             return;
         }
+        openShowMediaSession(video);
         Diag.log("play", "Show " + video.id + ": qualidade inicial " + showQualityHeight
                 + "p (máximo da Administração " + settings.get().maxHeight + "p; " + networkSummary() + ")");
         // O próximo item da fila é pré-carregado (link + primeiros megabytes)
@@ -3008,6 +3077,15 @@ public final class PlaybackService {
 
     /** Relay da prévia entregue ao show: a mesma sessão (mesmo buffer) e o stream que a resolveu. */
     private record AdoptedPreview(RelaySession relay, ResolvedStream stream) {
+    }
+
+    /**
+     * Sessão de mídia nova para o show (o vídeo pedido no telão): encerra a
+     * anterior, se ainda estava em andamento, e abre a próxima.
+     */
+    private void openShowMediaSession(Video video) {
+        mediaEnd(showMedia.get(), "outro vídeo pedido no show");
+        showMedia.set(openMediaSession("show", video));
     }
 
     /**
@@ -3184,6 +3262,8 @@ public final class PlaybackService {
         long gen = showGen.incrementAndGet();
         Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + why
                 + "; tentando de novo com " + plan.label());
+        mediaTo(showMedia.get(), MediaState.RECOVERING, "tentativa " + showAttempt + " falhou — " + why
+                + "; tentando de novo com " + plan.label());
         showLoading.set(true);
         showPlaying.set(false);
         showTime.set(resumeAt);
@@ -3252,6 +3332,8 @@ public final class PlaybackService {
                 handleShowFailure("Não foi possível iniciar a reprodução na tela do show.");
                 return;
             }
+            mediaTo(showMedia.get(), MediaState.OPENING, "player aberto — tentativa " + showAttempt
+                    + " (" + profileLabel(stream, relay) + ")");
             // No modo quadro a quadro a aba "Ao vivo" já mostra o mesmo quadro do
             // show: não existe espelho para abrir.
             if (mirrorVisible && !frameMode) {
@@ -3269,6 +3351,7 @@ public final class PlaybackService {
     }
 
     private void failShow(String message) {
+        mediaTo(showMedia.get(), MediaState.FAILED, message == null ? "falha no show" : message);
         showGen.incrementAndGet();
         stopShowWatch();
         stopShowDeadline();
@@ -3356,6 +3439,7 @@ public final class PlaybackService {
             return;
         }
         Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + message);
+        mediaTo(showMedia.get(), MediaState.RECOVERING, "tentativa " + showAttempt + " falhou — " + message);
         if (frameStarved()) {
             fallbackFromFrameMode(video, message);
             return;
@@ -3453,6 +3537,8 @@ public final class PlaybackService {
         }
         Diag.log("play", "Show " + video.id + ": o modo quadro a quadro não entregou quadros (" + reason
                 + ") — repetindo a tentativa " + showAttempt + " com o player tradicional");
+        mediaTo(showMedia.get(), MediaState.RECOVERING,
+                "modo quadro a quadro não entregou quadros — repetindo com o player tradicional");
         frameFallback = true;
         frameMode = false;
         clearShowImages();
@@ -3481,6 +3567,7 @@ public final class PlaybackService {
     private void retryShowInSeekMode(Video video, String reason) {
         Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt
                 + " repetida em modo seek (sem :start-time) — " + reason);
+        mediaTo(showMedia.get(), MediaState.RECOVERING, "repetindo a tentativa em modo seek — " + reason);
         showSeekStart = true;
         showFailureAttempt = -1;
         showFinishedHandled = false;
@@ -3500,6 +3587,8 @@ public final class PlaybackService {
     /** Reabre o arquivo local do show com um player novo (mesma tentativa). */
     private void retryShowLocalFile(Video video, String reason) {
         Diag.log("play", "Show " + video.id + ": reabrindo o arquivo local com um player novo — " + reason);
+        mediaTo(showMedia.get(), MediaState.RECOVERING,
+                "arquivo local falhou — reabrindo com um player novo (" + reason + ")");
         showLocalRetries++;
         showFailureAttempt = -1;
         showFinishedHandled = false;
@@ -3520,6 +3609,74 @@ public final class PlaybackService {
     private static String videoTitle(Video video) {
         return video == null || video.displayTitle() == null || video.displayTitle().isBlank()
                 ? "o vídeo" : "“" + video.displayTitle() + "”";
+    }
+
+    // ------------------------------------------------- Fase E: sessão de mídia (máquina de estados)
+
+    /** Sessão de mídia da prévia (a última aberta; null antes do primeiro pedido). */
+    public MediaSession previewMediaSession() {
+        return previewMedia.get();
+    }
+
+    /** Sessão de mídia do show (a última aberta; null antes do primeiro pedido). */
+    public MediaSession showMediaSession() {
+        return showMedia.get();
+    }
+
+    /** Abre uma sessão de mídia nova ("s1", "s2"…) e registra no log estruturado. */
+    private MediaSession openMediaSession(String screen, Video video) {
+        MediaSession session = MediaSession.begin("s" + mediaSessionSeq.incrementAndGet(), screen,
+                video == null || video.id == null ? "" : video.id,
+                video == null || video.displayTitle() == null ? "" : video.displayTitle(),
+                System::currentTimeMillis, this::mediaSessionChanged);
+        Diag.event("sessao", "aberta", "sessao", session.id(), "tela", screen,
+                "video", session.videoId(), "titulo", session.title());
+        return session;
+    }
+
+    /** Cada transição da sessão vira uma linha no log estruturado (eventos.jsonl) e no palco.log. */
+    private void mediaSessionChanged(MediaSession session, MediaSession.Change change) {
+        Diag.event("sessao", change.expected() ? "mudou" : "mudou_inesperado",
+                "sessao", session.id(), "tela", session.screen(), "video", session.videoId(),
+                "de", change.from().name(), "para", change.to().name(), "motivo", change.reason(),
+                "ms", change.atMs() - session.startedAtMs());
+    }
+
+    /** Leva a sessão a um estado (null-safe; o mesmo estado não faz nada). */
+    private static void mediaTo(MediaSession session, MediaState state, String reason) {
+        if (session != null) {
+            session.to(state, reason);
+        }
+    }
+
+    /** Encerra a sessão se ela ainda está em andamento (não mexe em FAILED/ENDED). */
+    private static void mediaEnd(MediaSession session, String reason) {
+        if (session != null && session.isActive()) {
+            session.to(MediaState.ENDED, reason);
+        }
+    }
+
+    /**
+     * Texto das sessões de mídia (atual e histórico de transições) para o
+     * diagnóstico exportado pela Administração.
+     */
+    public List<String> diagnosticLines() {
+        List<String> lines = new ArrayList<>();
+        MediaSession preview = previewMedia.get();
+        MediaSession show = showMedia.get();
+        lines.add("Sessão da prévia: " + (preview == null ? "(nenhuma)" : preview.summary()));
+        lines.add("Sessão do show: " + (show == null ? "(nenhuma)" : show.summary()));
+        lines.add("Histórico de sessões de mídia:");
+        if (preview == null && show == null) {
+            lines.add("  (nenhuma sessão aberta ainda)");
+        }
+        if (preview != null) {
+            lines.add(preview.historyText());
+        }
+        if (show != null && show != preview) {
+            lines.add(show.historyText());
+        }
+        return lines;
     }
 
     /** Prazo total de início esgotado na prévia (Fase D). */
@@ -3712,13 +3869,16 @@ public final class PlaybackService {
         AppSettings s = settings.get();
         int index = playlist.currentIndex();
         if (s.autoAdvance && index >= 0 && index + 1 < playlist.items().size()) {
+            mediaEnd(showMedia.get(), "fim do vídeo");
             startShowAt(index + 1);
             return;
         }
         if (s.showCloseAtQueueEnd) {
+            mediaEnd(showMedia.get(), "fim do vídeo — sequência concluída");
             showStop();
             showStatus.set("Sequência concluída");
         } else {
+            mediaEnd(showMedia.get(), "fim do vídeo");
             showPlaying.set(false);
             showLoading.set(false);
             dispose(mirrorSession);
@@ -3843,6 +4003,7 @@ public final class PlaybackService {
         stopFadeRunning = false;
         Video stopped = showVideo.get();
         Diag.log("play", "Show encerrado" + (stopped == null ? "" : " (" + stopped.id + ")"));
+        mediaEnd(showMedia.get(), "show encerrado pelo operador");
         showGen.incrementAndGet();
         stopShowWatch();
         stopQualityWatch();

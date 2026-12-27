@@ -2,8 +2,11 @@ package br.com.palco.ui;
 
 import br.com.palco.AppContext;
 import br.com.palco.core.AppSettings;
+import br.com.palco.core.Diag;
+import br.com.palco.core.DiagnosticExporter;
 import br.com.palco.domain.ScreenOption;
 import br.com.palco.media.ShowIdleImage;
+import br.com.palco.media.session.MediaSession;
 import br.com.palco.tools.BinaryManager;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
@@ -25,7 +28,11 @@ import javafx.scene.layout.VBox;
 import javafx.stage.Screen;
 import javafx.util.StringConverter;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -70,6 +77,8 @@ public final class AdminView extends VBox {
     private final Spinner<Integer> cachePrefetchSeconds = new Spinner<>();
     private final Label cacheStatus = new Label();
     private final Label dataDirLabel = new Label();
+    private final Label mediaSessionsLabel = new Label("Nenhuma sessão de mídia aberta ainda");
+    private final Label lastDiagnosticLabel = new Label("Nenhum diagnóstico exportado ainda");
 
     private boolean loading;
 
@@ -561,9 +570,109 @@ public final class AdminView extends VBox {
                 new HBox(8, clearCacheButton(), openCacheButton()),
                 groupTitle("Diagnóstico"),
                 settingRow("Pasta de dados", "Configurações, miniaturas, downloads e logs ficam aqui.", dataDirLabel),
+                settingRow("Sessões de mídia", "Estado atual e histórico das sessões de mídia da prévia e do show "
+                        + "(resolvendo o link → abrindo o player → tocando → pausada → recuperando → falhou/encerrada). "
+                        + "Cada transição também vai para o log estruturado (logs/eventos.jsonl).", mediaSessionsLabel),
+                settingRow("Exportar diagnóstico", "Gera um ZIP com o resumo do aplicativo, as sessões de mídia, os "
+                        + "últimos eventos e o log — para enviar quando algo der errado. Não inclui cookies nem senhas.",
+                        new HBox(8, exportDiagnosticButton(), openDiagnosticsButton())),
+                lastDiagnosticLabel,
                 new HBox(openFolder)
         );
+        mediaSessionsLabel.getStyleClass().add("status-value");
+        mediaSessionsLabel.setWrapText(true);
+        mediaSessionsLabel.setMaxWidth(460);
+        mediaSessionsLabel.setAlignment(Pos.TOP_RIGHT);
+        lastDiagnosticLabel.getStyleClass().add("field-hint");
+        lastDiagnosticLabel.setWrapText(true);
+        lastDiagnosticLabel.setMaxWidth(1000);
         return panel;
+    }
+
+    /** Pasta onde os ZIPs de diagnóstico são salvos (dentro dos dados do Palco). */
+    private Path diagnosticsDir() {
+        return ctx.paths.dataDir().resolve("diagnosticos");
+    }
+
+    private Button exportDiagnosticButton() {
+        Button export = Ui.button("Exportar diagnóstico", "download", "btn", "btn-primary", "btn-compact");
+        export.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
+        Ui.tooltip(export, "Gerar um arquivo ZIP com o resumo, as sessões de mídia, os últimos eventos e o log");
+        export.setOnAction(event -> exportDiagnostic());
+        return export;
+    }
+
+    private Button openDiagnosticsButton() {
+        Button open = Ui.button("Abrir pasta", "folder", "btn", "btn-ghost", "btn-compact");
+        open.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
+        Ui.tooltip(open, "Abrir no explorador a pasta com os diagnósticos exportados");
+        open.setOnAction(event -> host.openPath(diagnosticsDir()));
+        return open;
+    }
+
+    /**
+     * Exporta o diagnóstico (Fase E): ZIP com resumo.txt (ambiente, configurações
+     * sem cookies, fila, cache, fontes e sessões de mídia), eventos.jsonl e
+     * palco.log. O caminho do arquivo aparece no aviso e fica anotado no painel.
+     */
+    private void exportDiagnostic() {
+        refreshStatus();
+        try {
+            Path zip = DiagnosticExporter.export(diagnosticsDir(), diagnosticSummary(), Diag.file(), Diag.eventsFile(), null);
+            long kb = Math.max(1, Files.size(zip) / 1024);
+            Diag.event("diagnostico", "exportado", "arquivo", zip.getFileName().toString(), "kb", kb);
+            lastDiagnosticLabel.setText("Último diagnóstico: " + zip + " (" + kb + " KB)");
+            host.toast("Diagnóstico salvo em " + zip, ToastType.SUCCESS);
+        } catch (IOException | RuntimeException e) {
+            Diag.log("diag", "Falha ao exportar o diagnóstico: " + e.getMessage());
+            host.toast("Não foi possível exportar o diagnóstico: " + e.getMessage(), ToastType.ERROR);
+        }
+    }
+
+    /** Linhas do resumo.txt do diagnóstico: ambiente, configurações, fila, cache, fontes e sessões de mídia. */
+    private List<String> diagnosticSummary() {
+        List<String> lines = new ArrayList<>();
+        lines.add("Gerado em: " + LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm:ss")));
+        lines.addAll(DiagnosticExporter.environment(ctx.playback.engineDescription(), ytDlpSummary.getText(),
+                ffmpegSummary.getText(), quickJsSummary.getText()));
+        lines.add("Motor em uso: " + engineStatus.getText());
+        lines.add("Pasta de dados: " + ctx.paths.dataDir());
+        lines.add("Logs: " + Diag.file() + " · " + Diag.eventsFile());
+        lines.add("");
+        lines.addAll(DiagnosticExporter.settings(ctx.settings()));
+        lines.add("");
+        List<br.com.palco.domain.Video> items = ctx.playlist.items();
+        int current = ctx.playlist.currentIndex();
+        lines.add("Fila: " + items.size() + " vídeo(s)"
+                + (current >= 0 && current < items.size() ? ", item atual " + (current + 1) : ""));
+        int shown = Math.min(items.size(), 50);
+        for (int i = 0; i < shown; i++) {
+            br.com.palco.domain.Video v = items.get(i);
+            List<String> marks = new ArrayList<>();
+            if (v.isLocalFile()) {
+                marks.add("arquivo do computador");
+            } else if (ctx.downloadStore.isDownloaded(v.id)) {
+                marks.add("baixado");
+            }
+            if (v.pinned) {
+                marks.add("fixado");
+            }
+            lines.add("  " + (i + 1) + ". " + v.id + " — " + v.displayTitle()
+                    + (marks.isEmpty() ? "" : " [" + String.join(", ", marks) + "]"));
+        }
+        if (items.size() > shown) {
+            lines.add("  … e mais " + (items.size() - shown) + " vídeo(s)");
+        }
+        lines.add("");
+        br.com.palco.cache.MediaCache.Stats st = ctx.playback.cache().stats();
+        lines.add("Cache local: " + cacheMb(st.bytes()) + " de " + cacheMb(st.maxBytes()) + " · " + st.videos()
+                + " vídeo(s), " + st.complete() + " completo(s), " + st.pinned() + " fixado(s), " + st.inUse()
+                + " em uso agora" + (ctx.playback.cultoMode() ? " · modo culto ligado" : ""));
+        lines.add("Fontes do YouTube: " + sourceStatus.getText());
+        lines.add("Plugin do navegador: " + pluginStatus.getText());
+        lines.add("");
+        lines.addAll(ctx.playback.diagnosticLines());
+        return lines;
     }
 
     /** Botão que esquece a saúde dos planos de acesso e volta ao acesso padrão primeiro. */
@@ -867,6 +976,7 @@ public final class AdminView extends VBox {
             engineStatus.getStyleClass().add("error");
         }
         dataDirLabel.setText(ctx.paths.dataDir().toString());
+        refreshMediaSessions();
         refreshSourceStatus();
         refreshCacheStatus();
 
@@ -884,6 +994,22 @@ public final class AdminView extends VBox {
                     + (reason == null || reason.isBlank() ? "." : ": " + reason));
             pluginStatus.getStyleClass().add("error");
         }
+    }
+
+    /** Texto do grupo "Diagnóstico": resumo das sessões de mídia da prévia e do show. */
+    private void refreshMediaSessions() {
+        MediaSession preview = ctx.playback.previewMediaSession();
+        MediaSession show = ctx.playback.showMediaSession();
+        List<String> parts = new ArrayList<>();
+        if (preview != null) {
+            parts.add("Prévia: " + preview.summary());
+        }
+        if (show != null && show != preview) {
+            parts.add("Show: " + show.summary());
+        }
+        mediaSessionsLabel.setText(parts.isEmpty()
+                ? "Nenhuma sessão de mídia aberta ainda"
+                : String.join("\n", parts));
     }
 
     private static int engineIndex(String value) {

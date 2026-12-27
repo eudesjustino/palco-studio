@@ -218,6 +218,15 @@ public final class ContentWatchdog {
         return gaveUp;
     }
 
+    /**
+     * O vídeo está parado agora (a última amostra não avançou)? Serve para a
+     * sessão de mídia (Fase E) saber quando a recuperação acabou e o vídeo
+     * voltou a andar.
+     */
+    public boolean frozen() {
+        return frozenSince != 0;
+    }
+
     private void prime(Sample s) {
         primed = true;
         baselineReset = false;
