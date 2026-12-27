@@ -133,9 +133,28 @@ public final class PreviewModal extends VBox {
         emptyOverlay.setAlignment(Pos.CENTER);
         emptyOverlay.getStyleClass().add("video-overlay");
         emptyOverlay.visibleProperty().bind(Bindings.createBooleanBinding(
-                () -> ctx.playback.previewVideoProperty().get() == null && !ctx.playback.previewLoadingProperty().get(),
-                ctx.playback.previewVideoProperty(), ctx.playback.previewLoadingProperty()));
+                () -> ctx.playback.previewVideoProperty().get() == null && !ctx.playback.previewLoadingProperty().get()
+                        && ctx.playback.previewErrorProperty().get().isEmpty(),
+                ctx.playback.previewVideoProperty(), ctx.playback.previewLoadingProperty(),
+                ctx.playback.previewErrorProperty()));
         emptyOverlay.managedProperty().bind(emptyOverlay.visibleProperty());
+
+        // Falha visível (Fase D): quando a prévia não toca, o motivo fica na
+        // tela da prévia (em vez de só um aviso que some) até o operador
+        // escolher outro vídeo ou fechar.
+        Label errorTitle = new Label("Não foi possível tocar na prévia");
+        errorTitle.getStyleClass().add("overlay-title");
+        Label errorDetail = new Label();
+        errorDetail.getStyleClass().add("overlay-subtitle");
+        errorDetail.setWrapText(true);
+        errorDetail.setMaxWidth(560);
+        errorDetail.setTextAlignment(javafx.scene.text.TextAlignment.CENTER);
+        errorDetail.textProperty().bind(ctx.playback.previewErrorProperty());
+        VBox errorOverlay = new VBox(10, errorTitle, errorDetail);
+        errorOverlay.setAlignment(Pos.CENTER);
+        errorOverlay.getStyleClass().add("video-overlay");
+        errorOverlay.visibleProperty().bind(ctx.playback.previewErrorProperty().isNotEmpty());
+        errorOverlay.managedProperty().bind(errorOverlay.visibleProperty());
 
         // Fade-out do fim do vídeo: a imagem escurece junto com o som.
         Rectangle previewFade = new Rectangle();
@@ -148,7 +167,7 @@ public final class PreviewModal extends VBox {
         previewFade.heightProperty().bind(surface.heightProperty());
         previewFade.opacityProperty().bind(ctx.playback.previewFadeProperty());
 
-        surface.getChildren().addAll(previewImage, previewFade, emptyOverlay, loadingOverlay);
+        surface.getChildren().addAll(previewImage, previewFade, emptyOverlay, loadingOverlay, errorOverlay);
 
         // Informações do vídeo
         previewTitle.getStyleClass().add("now-title");

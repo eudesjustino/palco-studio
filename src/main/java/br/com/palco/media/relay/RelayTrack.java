@@ -2,6 +2,7 @@ package br.com.palco.media.relay;
 
 import br.com.palco.core.Diag;
 import br.com.palco.media.ResolvedStream;
+import br.com.palco.media.resilience.HostCircuit;
 import com.sun.net.httpserver.HttpExchange;
 
 import java.io.IOException;
@@ -104,6 +105,10 @@ final class RelayTrack implements AutoCloseable {
     private final Path file;
     /** Quem pede endereços novos se o link expirar no meio da reprodução (trocável: o show assume o relay da prévia). */
     private volatile TrackRecovery recovery;
+    /** Disjuntores por servidor de vídeo (Fase D): alimentados com o que a faixa descobre sobre o upstream. */
+    private volatile HostCircuit circuit;
+    /** Endereço que a faixa está tentando agora (para o disjuntor do servidor). */
+    private volatile String currentUrl = "";
     private final Object lock = new Object();
 
     // Estado protegido por lock.
@@ -259,6 +264,16 @@ final class RelayTrack implements AutoCloseable {
         this.recovery = recovery;
     }
 
+    /**
+     * Liga a faixa ao disjuntor do servidor de vídeo: os primeiros bytes
+     * fecham o disjuntor do endereço; uma falha sem nenhum byte (tempo
+     * esgotado, conexão recusada, resposta inválida — não a recusa do link)
+     * conta contra ele; fechar sem nada e sem erro libera o teste em andamento.
+     */
+    void setCircuit(HostCircuit circuit) {
+        this.circuit = circuit;
+    }
+
     /** Texto curto para os logs: "vídeo 640 KB/12,3 MB" etc. */
     String describe() {
         synchronized (lock) {
@@ -322,6 +337,9 @@ final class RelayTrack implements AutoCloseable {
                 start = base + watermark;
                 gen = generation;
                 idx = urlIndex;
+                if (idx >= 0 && idx < urls.size()) {
+                    currentUrl = urls.get(idx);
+                }
                 // Hedge na primeira conexão de cada geração (início, seek ou
                 // retomada da pré-carga): se a principal travar, a segunda
                 // entrega os bytes e o buffer não fica parado esperando.
@@ -456,6 +474,10 @@ final class RelayTrack implements AutoCloseable {
                     if (first) {
                         Diag.log("relay", name + ": primeiros bytes em " + (System.nanoTime() - attemptAt) / 1_000_000
                                 + " ms (a partir de " + start + ")");
+                        HostCircuit c = circuit;
+                        if (c != null) {
+                            c.recordSuccess(currentUrl);
+                        }
                     }
                     synchronized (lock) {
                         if (closed) {
@@ -903,11 +925,22 @@ final class RelayTrack implements AutoCloseable {
     }
 
     private void fail(String message) {
+        boolean hostFailed;
         synchronized (lock) {
             if (error == null && !closed) {
                 error = message;
                 lock.notifyAll();
+            } else {
+                return;
             }
+            // Nada foi entregue e a causa não é a recusa do link (403/404/410/416,
+            // que a escada de acesso trata): quem falhou foi o servidor.
+            hostFailed = base + watermark == 0 && message != null && !message.contains("recusou o link");
+        }
+        HostCircuit c = circuit;
+        if (hostFailed && c != null) {
+            c.recordFailure(currentUrl);
+            Diag.log("relay", name + ": servidor " + c.describe(currentUrl));
         }
     }
 
@@ -1237,6 +1270,16 @@ final class RelayTrack implements AutoCloseable {
             try {
                 Files.deleteIfExists(file);
             } catch (IOException ignored) {
+            }
+        }
+        HostCircuit hc = circuit;
+        if (hc != null) {
+            boolean nothing;
+            synchronized (lock) {
+                nothing = base + watermark == 0 && error == null;
+            }
+            if (nothing) {
+                hc.abandon(currentUrl); // fechou sem resposta: libera o teste do disjuntor
             }
         }
     }

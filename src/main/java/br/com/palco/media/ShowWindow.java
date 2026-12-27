@@ -10,7 +10,9 @@ import javafx.scene.image.ImageView;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyCombination;
 import javafx.scene.input.KeyEvent;
+import javafx.scene.control.Label;
 import javafx.scene.layout.StackPane;
+import javafx.scene.layout.VBox;
 import javafx.scene.paint.Color;
 import javafx.scene.shape.Rectangle;
 import javafx.stage.Screen;
@@ -36,6 +38,15 @@ public final class ShowWindow {
     private Image idleImage;
     /** Camada preta por cima do vídeo: é ela que escurece a imagem no fade-out do fim. */
     private final Rectangle fadeOverlay = new Rectangle();
+    /**
+     * Aviso de falha (Fase D): quando o vídeo não toca, o telão continua na
+     * tela mostrando o que aconteceu — em vez de sumir (preto) sem explicação.
+     */
+    private final VBox failureBox = new VBox(14);
+    private final Label failureHeading = new Label();
+    private final Label failureTitle = new Label();
+    private final Label failureMessage = new Label();
+    private final Label failureHint = new Label();
     private final Scene scene;
     private boolean cursorHidden = true;
     private boolean alwaysOnTopRequested = true;
@@ -64,7 +75,24 @@ public final class ShowWindow {
         fadeOverlay.setOpacity(0);
         fadeOverlay.setMouseTransparent(true);
         fadeOverlay.setManaged(false);
-        StackPane root = new StackPane(idleView, imageView, fadeOverlay);
+        failureHeading.setStyle("-fx-font-size: 34px; -fx-font-weight: bold; -fx-text-fill: #FFFFFF;");
+        failureTitle.setStyle("-fx-font-size: 22px; -fx-font-weight: bold; -fx-text-fill: #FFB4A8;");
+        failureMessage.setStyle("-fx-font-size: 19px; -fx-text-fill: #D6DCE4;");
+        failureHint.setStyle("-fx-font-size: 15px; -fx-text-fill: #8B949E;");
+        for (Label l : List.of(failureHeading, failureTitle, failureMessage, failureHint)) {
+            l.setWrapText(true);
+            l.setMaxWidth(1000);
+            l.setAlignment(javafx.geometry.Pos.CENTER);
+            l.setTextAlignment(javafx.scene.text.TextAlignment.CENTER);
+        }
+        failureBox.getChildren().addAll(failureHeading, failureTitle, failureMessage, failureHint);
+        failureBox.setAlignment(javafx.geometry.Pos.CENTER);
+        failureBox.setStyle("-fx-background-color: #0B0D10; -fx-padding: 48px;");
+        // Continua gerenciada pelo StackPane (que a estica por cima de tudo);
+        // escondida por visible=false, não aparece nem ocupa nada.
+        failureBox.setVisible(false);
+        failureBox.setMouseTransparent(true);
+        StackPane root = new StackPane(idleView, imageView, fadeOverlay, failureBox);
         root.setStyle("-fx-background-color: #000000;");
         this.scene = new Scene(root, 1280, 720, Color.BLACK);
         this.imageView.fitWidthProperty().bind(scene.widthProperty());
@@ -129,6 +157,47 @@ public final class ShowWindow {
     }
 
     /**
+     * Mostra no telão o aviso de que o vídeo não tocou (Fase D): título curto,
+     * nome do vídeo, o motivo em linguagem clara e o que fazer. Fica na tela até
+     * outro vídeo começar ({@link #clearFailure()}) ou o operador fechar (ESC).
+     */
+    public void showFailure(String heading, String videoTitle, String message, String hint) {
+        failureHeading.setText(heading == null ? "" : heading);
+        String cleanTitle = videoTitle == null ? "" : videoTitle.trim();
+        // Quando a própria mensagem já cita o vídeo, a linha do título sai
+        // para o cartão não repetir o mesmo nome duas vezes.
+        boolean showTitle = !cleanTitle.isEmpty() && (message == null || !message.contains(cleanTitle));
+        failureTitle.setText(cleanTitle);
+        failureTitle.setVisible(showTitle);
+        failureTitle.setManaged(showTitle);
+        failureMessage.setText(message == null ? "" : message);
+        failureHint.setText(hint == null ? "" : hint);
+        failureBox.setVisible(true);
+        // O cartão pede o foco: o ESC (e o aviso "pressione ESC") vale já, mesmo
+        // que o operador tenha clicado na janela dele depois de mandar tocar.
+        if (stage.isShowing()) {
+            stage.toFront();
+            stage.requestFocus();
+        }
+    }
+
+    /** Tira o aviso de falha do telão (o próximo vídeo começa limpo). */
+    public void clearFailure() {
+        if (failureBox.isVisible()) {
+            failureBox.setVisible(false);
+            failureHeading.setText("");
+            failureTitle.setText("");
+            failureMessage.setText("");
+            failureHint.setText("");
+        }
+    }
+
+    /** O aviso de falha está na tela? (diagnóstico e testes) */
+    public boolean failureShowing() {
+        return failureBox.isVisible();
+    }
+
+    /**
      * Define a imagem de espera da tela do show ({@code null} = tela preta,
      * padrão). Ela aparece enquanto o vídeo não tem quadro.
      */
@@ -175,6 +244,7 @@ public final class ShowWindow {
      */
     public void showOn(int screenIndex, boolean alwaysOnTop, boolean hideCursor, boolean sameScreenAsOperator,
                        boolean bringToFront) {
+        clearFailure(); // o telão reabre limpo; um aviso de falha antigo não fica
         List<Screen> screens = Screen.getScreens();
         if (screens.isEmpty()) {
             return;
@@ -236,6 +306,7 @@ public final class ShowWindow {
     }
 
     public void hide() {
+        clearFailure();
         if (stage.isShowing()) {
             closing = true;
             try {

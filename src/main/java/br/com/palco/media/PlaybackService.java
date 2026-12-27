@@ -10,6 +10,8 @@ import br.com.palco.media.source.SourceBroker;
 import br.com.palco.media.engine.PlaybackEngines;
 import br.com.palco.media.engine.mpv.MpvNative;
 import br.com.palco.media.engine.mpv.MpvPlayerSession;
+import br.com.palco.media.resilience.ContentWatchdog;
+import br.com.palco.media.resilience.StartDeadline;
 import br.com.palco.media.relay.MediaRelay;
 import br.com.palco.media.relay.PrefetchCache;
 import br.com.palco.media.relay.RelaySession;
@@ -195,8 +197,17 @@ public final class PlaybackService {
     /** Duração padrão do fade-out do botão "Encerrar show" (Administração troca; 0 fecha na hora). */
     private static final long STOP_FADE_MS = 700;
     private boolean stopFadeRunning;
-    /** Tempo máximo para preparar uma tentativa da prévia (yt-dlp + relay) antes de desistir. */
-    private static final long PREVIEW_RESOLVE_DEADLINE_MS = 100_000;
+    /**
+     * Prazo total do início (clique → primeiro quadro), prévia e show (Fase D):
+     * um só, de ponta a ponta, somando resolução, relay, abertura do player e
+     * todas as tentativas da escada. Vencido, o Palco para de tentar e mostra a
+     * falha — o operador não fica esperando sem saber se o vídeo vai tocar.
+     */
+    private static final long START_TOTAL_DEADLINE_MS = StartDeadline.DEFAULT_TOTAL_MS;
+    /** Intervalo entre as amostras do vigia de conteúdo (meio da reprodução). */
+    private static final long CONTENT_POLL_MS = 500;
+    /** Quantas vezes o stream pode ser reaberto no mesmo vídeo depois de um congelamento. */
+    private static final int MAX_FREEZE_REOPENS = 1;
     /** Quadros que a prévia já tinha recebido quando a tentativa atual começou. */
     private long previewFramesAtStart;
     /** Muda a cada tentativa da prévia (invalida o prazo de preparação anterior). */
@@ -283,6 +294,34 @@ public final class PlaybackService {
     /** Quadros entregues pelo VLC no início da tentativa atual do show. */
     private long showFramesAtStart;
     private boolean attached;
+    // ------------------------------------------------- Fase D: prazos, vigia de conteúdo e falha visível
+    /** Instante em que vence o prazo total de início da prévia e do show (0 = sem prazo). */
+    private long previewDeadlineAt;
+    private long showDeadlineAt;
+    /** O prazo total venceu: a falha é final (não entra na escada de tentativas). */
+    private boolean previewDeadlineHit;
+    private boolean showDeadlineHit;
+    private Timeline showDeadline;
+    private long showDeadlineToken;
+    /** Vigia de conteúdo (meio da reprodução) da prévia e do show. */
+    private Timeline previewContentWatch;
+    private Timeline showContentWatch;
+    private ContentWatchdog previewContentWatchdog;
+    private ContentWatchdog showContentWatchdog;
+    /** O player está esperando buffer (onBuffering < 100%) na prévia e no show. */
+    private volatile boolean previewBuffering;
+    private volatile boolean showBuffering;
+    /** Reaberturas por congelamento já feitas no vídeo atual (limite MAX_FREEZE_REOPENS). */
+    private int previewFreezeReopens;
+    private int showFreezeReopens;
+    /** O vídeo congelou no meio: a mensagem final fala do congelamento. */
+    private boolean previewFroze;
+    private boolean showFroze;
+    /** O relay recusou abrir porque o servidor de vídeo está em descanso (disjuntor aberto). */
+    private boolean previewCircuitOpen;
+    private boolean showCircuitOpen;
+    /** Falha visível da prévia (texto do aviso na tela da prévia; vazio = nenhuma). */
+    private final StringProperty previewError = new SimpleStringProperty("");
     private volatile long previewTotalBytes;
     private volatile long showTotalBytes;
     /** Relay local (criado sob demanda): baixa o stream e o entrega ao VLC por 127.0.0.1. */
@@ -569,6 +608,27 @@ public final class PlaybackService {
     private void onShowEscape() {
         if (showActive.get()) {
             showStop();
+        } else {
+            // Tela de falha aberta no telão: o ESC fecha, como o "Encerrar show".
+            dismissShowFailure();
+        }
+    }
+
+    /** O telão está mostrando o aviso de falha (Fase D)? */
+    public boolean showFailureShowing() {
+        ShowWindow w = showWindow;
+        return w != null && w.isShowing() && w.failureShowing() && !showActive.get();
+    }
+
+    /**
+     * Fecha o aviso de falha do telão (ESC na tela do show ou na do operador,
+     * ou "Encerrar show"). Não mexe no show em andamento.
+     */
+    public void dismissShowFailure() {
+        if (!showActive.get() && showWindow != null && showWindow.isShowing()) {
+            showWindow.hide();
+            showStatus.set("Tela do show fechada");
+            Diag.log("play", "Tela do show fechada (aviso de falha)");
         }
     }
 
@@ -842,6 +902,11 @@ public final class PlaybackService {
                 public void onError() {
                     Platform.runLater(PlaybackService.this::handlePreviewFailure);
                 }
+
+                @Override
+                public void onBuffering(float percent) {
+                    previewBuffering = percent < 100f;
+                }
             }));
         self[0] = session;
         return session;
@@ -911,6 +976,7 @@ public final class PlaybackService {
 
                 @Override
                 public void onBuffering(float percent) {
+                    showBuffering = percent < 100f;
                     if (percent < 100f) {
                         Platform.runLater(() -> {
                             if (showActive.get() && !showPlaying.get()) {
@@ -1063,6 +1129,7 @@ public final class PlaybackService {
      * hora de tocar, depois que a liberação terminar (ver {@link #awaitReleases}).
      */
     private void resetPreviewSession() {
+        stopPreviewContentWatch();
         dispose(previewSession);
         previewSession = null;
         closeRelay(previewRelay);
@@ -1077,6 +1144,7 @@ public final class PlaybackService {
 
     /** Para e libera os players do show e do espelho (o próximo show recria). */
     private void releaseShowSessions() {
+        stopShowContentWatch();
         dispose(showSession);
         showSession = null;
         dispose(mirrorSession);
@@ -1220,7 +1288,15 @@ public final class PlaybackService {
         }
         long gen = previewGen.incrementAndGet();
         stopPreviewWatch();
+        stopPreviewContentWatch();
         previewRequestedAt = System.nanoTime();
+        previewDeadlineAt = StartDeadline.at(System.currentTimeMillis(), START_TOTAL_DEADLINE_MS).deadlineAt();
+        previewDeadlineHit = false;
+        previewFreezeReopens = 0;
+        previewFroze = false;
+        previewCircuitOpen = false;
+        previewBuffering = false;
+        previewError.set("");
         previewLoggedAttempt = -1;
         previewVideo.set(video);
         previewLoading.set(true);
@@ -1331,11 +1407,15 @@ public final class PlaybackService {
                     relay = relay().open(stream, previewRecovery(video, gen));
                 } catch (RuntimeException e) {
                     String why = messageOf(e);
+                    boolean circuit = e instanceof MediaRelay.CircuitOpenException;
                     Platform.runLater(() -> {
                         if (gen != previewGen.get()) {
                             return;
                         }
                         Diag.log("play", "Prévia " + video.id + ": buffer local falhou: " + why);
+                        if (circuit) {
+                            previewCircuitOpen = true;
+                        }
                         handlePreviewFailure();
                     });
                     return;
@@ -1387,23 +1467,28 @@ public final class PlaybackService {
     }
 
     /**
-     * Prazo de preparação da prévia: se o yt-dlp e o relay não entregarem o
-     * vídeo em {@link #PREVIEW_RESOLVE_DEADLINE_MS}, a tentativa é dada como
-     * falha (vai para a próxima forma ou mostra o aviso). Sem isto, um yt-dlp
-     * ou um download que não responde deixava a prévia presa em "Tentando
-     * outro formato de vídeo..." para sempre.
+     * Prazo total de início da prévia (clique → primeiro quadro): vencido, a
+     * tentativa em andamento é dada como falha final (sem entrar na escada de
+     * tentativas) e o operador vê o aviso. Antes era só o prazo de preparação
+     * de cada tentativa (100 s), e a escada podia somar vários prazos: um
+     * yt-dlp ou um download que não responde prendia a prévia em "Tentando
+     * outro formato de vídeo..." por muito tempo.
      */
     private void armPreviewDeadline(long gen, int attempt) {
         stopPreviewDeadline();
         long token = ++previewAttemptToken;
-        previewDeadline = new Timeline(new KeyFrame(Duration.millis(PREVIEW_RESOLVE_DEADLINE_MS), e -> {
+        long left = previewDeadlineAt <= 0
+                ? START_TOTAL_DEADLINE_MS
+                : Math.max(0, previewDeadlineAt - System.currentTimeMillis());
+        previewDeadline = new Timeline(new KeyFrame(Duration.millis(left), e -> {
             stopPreviewDeadline();
-            if (gen != previewGen.get() || token != previewAttemptToken) {
+            if (gen != previewGen.get() || token != previewAttemptToken || !previewLoading.get()) {
                 return;
             }
             Video video = previewVideo.get();
-            Diag.log("play", "Prévia " + (video == null ? "?" : video.id) + ": a preparação passou de "
-                    + PREVIEW_RESOLVE_DEADLINE_MS / 1000 + " s (tentativa " + attempt + ")");
+            Diag.log("play", "Prévia " + (video == null ? "?" : video.id) + ": o vídeo não começou em "
+                    + StartDeadline.describe(START_TOTAL_DEADLINE_MS) + " (prazo esgotado, tentativa " + attempt + ")");
+            previewDeadlineHit = true;
             previewFailureToken = -1; // esta tentativa ainda não teve falha tratada
             handlePreviewFailure();
         }));
@@ -1444,6 +1529,7 @@ public final class PlaybackService {
         Diag.log("play", "Prévia " + video.id + ": tentativa " + attempt + " (" + profileLabel(stream, relay) + ")");
         PlaybackEngine session = previewSession;
         long resumeAt = previewResumeMillis;
+        previewBuffering = false;
         // O volume é o último escolhido pelo operador (o controle deslizante da
         // prévia), não o valor antigo que ficou no arquivo de configurações.
         boolean ok = session.play(source, previewVolume);
@@ -1464,6 +1550,7 @@ public final class PlaybackService {
             }
             armPreviewWatchdog(gen, attempt, session);
             armQualityWatch(gen, attempt, session);
+            armPreviewContentWatch(gen, attempt, session);
         }
     }
 
@@ -1491,6 +1578,8 @@ public final class PlaybackService {
             if (previewTime.get() >= Math.max(STARTED_MS, previewStartPos + STARTED_MS)
                     || previewFrames.frameCount() > previewFramesAtStart) {
                 stopPreviewWatch();
+                previewDeadlineAt = 0; // começou: o prazo total de início foi cumprido
+                stopPreviewDeadline();
                 return;
             }
             long now = System.currentTimeMillis();
@@ -1537,6 +1626,8 @@ public final class PlaybackService {
             boolean hasFrames = !frameMode || liveFrames.frameCount() > showFramesAtStart;
             if (started && hasFrames) {
                 stopShowWatch();
+                showDeadlineAt = 0; // começou: o prazo total de início foi cumprido
+                stopShowDeadline();
                 return;
             }
             long now = System.currentTimeMillis();
@@ -1577,6 +1668,175 @@ public final class PlaybackService {
         if (showWatch != null) {
             showWatch.stop();
             showWatch = null;
+        }
+    }
+
+    /**
+     * Prazo total do início do show (clique → primeiro quadro, Fase D): vencido,
+     * o show desiste de todas as tentativas e mostra a falha na tela — não fica
+     * tentando formatos/planos indefinidamente.
+     */
+    private void armShowDeadline(long gen) {
+        stopShowDeadline();
+        long token = ++showDeadlineToken;
+        long left = showDeadlineAt <= 0
+                ? START_TOTAL_DEADLINE_MS
+                : Math.max(0, showDeadlineAt - System.currentTimeMillis());
+        showDeadline = new Timeline(new KeyFrame(Duration.millis(left), e -> {
+            stopShowDeadline();
+            if (gen != showGen.get() || token != showDeadlineToken || !showActive.get() || !showLoading.get()) {
+                return;
+            }
+            Video video = showVideo.get();
+            Diag.log("play", "Show " + (video == null ? "?" : video.id) + ": o vídeo não começou em "
+                    + StartDeadline.describe(START_TOTAL_DEADLINE_MS) + " (prazo esgotado, tentativa " + showAttempt + ")");
+            showDeadlineHit = true;
+            showFailureAttempt = -1; // o prazo vale como uma falha nova desta tentativa
+            handleShowFailure("O vídeo não começou a tocar a tempo.");
+        }));
+        showDeadline.setCycleCount(1);
+        showDeadline.play();
+    }
+
+    private void stopShowDeadline() {
+        if (showDeadline != null) {
+            showDeadline.stop();
+            showDeadline = null;
+        }
+    }
+
+    // ------------------------------------------------ vigia de conteúdo (Fase D)
+
+    /**
+     * Vigia de conteúdo da prévia: depois que o vídeo começou, confere a cada
+     * meio segundo se o tempo e os quadros avançam. Parado por 3 s (tocando, não
+     * pausado) → reposiciona o player no ponto atual; continua parado por 6 s →
+     * reabre o stream no mesmo ponto (próxima tentativa); continua por mais 6 s
+     * → desiste e mostra a falha. Esperar buffer com a rede entregando não
+     * conta como travamento (é rede lenta: quem age é a qualidade adaptativa).
+     */
+    private void armPreviewContentWatch(long gen, int attempt, PlaybackEngine session) {
+        stopPreviewContentWatch();
+        previewContentWatchdog = new ContentWatchdog();
+        previewContentWatch = new Timeline(new KeyFrame(Duration.millis(CONTENT_POLL_MS), e -> {
+            Video video = previewVideo.get();
+            if (gen != previewGen.get() || previewAttempt != attempt || video == null || previewSession != session
+                    || previewLoading.get()) {
+                stopPreviewContentWatch();
+                return;
+            }
+            RelaySession relay = previewRelay;
+            ContentWatchdog.Verdict v = previewContentWatchdog.sample(new ContentWatchdog.Sample(
+                    System.currentTimeMillis(), previewTime.get(), previewFrames.frameCount(),
+                    session.isPlaying(), session.isPaused(), previewBuffering,
+                    relay == null ? -1 : relay.downloadedBytes(), session.readBytes()));
+            switch (v.action()) {
+                case NONE -> {
+                }
+                case NUDGE -> {
+                    long pos = previewTime.get();
+                    Diag.log("play", "Prévia " + video.id + ": o vídeo parou (" + v.reason()
+                            + ") — reposicionando o player em " + pos + " ms");
+                    previewContentWatchdog.onNudgeApplied();
+                    seekPreview(pos);
+                }
+                case REOPEN -> {
+                    long pos = previewTime.get();
+                    stopPreviewContentWatch();
+                    if (previewFreezeReopens >= MAX_FREEZE_REOPENS) {
+                        Diag.log("play", "Prévia " + video.id + ": " + v.reason() + " — desistindo");
+                        previewFroze = true;
+                        handlePreviewError(frozenPreviewMessage(video));
+                        return;
+                    }
+                    previewFreezeReopens++;
+                    previewFroze = true;
+                    Diag.log("play", "Prévia " + video.id + ": " + v.reason() + " — reabrindo o stream em " + pos + " ms");
+                    previewResumeMillis = pos;
+                    previewTime.set(pos);
+                    previewFailureToken = -1;
+                    handlePreviewFailure();
+                }
+                case GIVE_UP -> {
+                    Diag.log("play", "Prévia " + video.id + ": " + v.reason() + " — desistindo");
+                    stopPreviewContentWatch();
+                    previewFroze = true;
+                    handlePreviewError(frozenPreviewMessage(video));
+                }
+            }
+        }));
+        previewContentWatch.setCycleCount(Timeline.INDEFINITE);
+        previewContentWatch.play();
+    }
+
+    private void stopPreviewContentWatch() {
+        if (previewContentWatch != null) {
+            previewContentWatch.stop();
+            previewContentWatch = null;
+        }
+    }
+
+    /** Mesmo vigia de conteúdo da prévia para a tela do show. */
+    private void armShowContentWatch(long gen, int attempt, PlaybackEngine session) {
+        stopShowContentWatch();
+        showContentWatchdog = new ContentWatchdog();
+        showContentWatch = new Timeline(new KeyFrame(Duration.millis(CONTENT_POLL_MS), e -> {
+            Video video = showVideo.get();
+            if (gen != showGen.get() || showAttempt != attempt || video == null || !showActive.get()
+                    || showSession != session || showLoading.get()) {
+                stopShowContentWatch();
+                return;
+            }
+            RelaySession relay = showRelay;
+            long frames = (frameMode ? liveFrames : showFrames).frameCount();
+            ContentWatchdog.Verdict v = showContentWatchdog.sample(new ContentWatchdog.Sample(
+                    System.currentTimeMillis(), showTime.get(), frames,
+                    session.isPlaying(), session.isPaused(), showBuffering,
+                    relay == null ? -1 : relay.downloadedBytes(), session.readBytes()));
+            switch (v.action()) {
+                case NONE -> {
+                }
+                case NUDGE -> {
+                    long pos = showTime.get();
+                    Diag.log("play", "Show " + video.id + ": o vídeo parou (" + v.reason()
+                            + ") — reposicionando o player em " + pos + " ms");
+                    showContentWatchdog.onNudgeApplied();
+                    showSeek(pos);
+                }
+                case REOPEN -> {
+                    long pos = showTime.get();
+                    stopShowContentWatch();
+                    if (showFreezeReopens >= MAX_FREEZE_REOPENS) {
+                        Diag.log("play", "Show " + video.id + ": " + v.reason() + " — desistindo");
+                        showFroze = true;
+                        failShow(frozenFailureMessage(video));
+                        return;
+                    }
+                    showFreezeReopens++;
+                    showFroze = true;
+                    Diag.log("play", "Show " + video.id + ": " + v.reason() + " — reabrindo o stream em " + pos + " ms");
+                    showStartMillis = Math.max(showStartMillis, pos);
+                    showSeekStart = false;
+                    showTime.set(showStartMillis);
+                    showFailureAttempt = -1;
+                    handleShowFailure("O vídeo travou e não voltou a tocar.", showAttempt + 1, false);
+                }
+                case GIVE_UP -> {
+                    Diag.log("play", "Show " + video.id + ": " + v.reason() + " — desistindo");
+                    stopShowContentWatch();
+                    showFroze = true;
+                    failShow(frozenFailureMessage(video));
+                }
+            }
+        }));
+        showContentWatch.setCycleCount(Timeline.INDEFINITE);
+        showContentWatch.play();
+    }
+
+    private void stopShowContentWatch() {
+        if (showContentWatch != null) {
+            showContentWatch.stop();
+            showContentWatch = null;
         }
     }
 
@@ -2395,6 +2655,15 @@ public final class PlaybackService {
         }
         previewFailureToken = previewMediaToken;
         stopPreviewWatch();
+        if (previewDeadlineHit) {
+            // Prazo total de início esgotado: não tenta mais nada, mostra o aviso.
+            Diag.log("play", "Prévia " + video.id + ": prazo de início esgotado — desistindo");
+            stopPreviewDeadline();
+            stopPreviewContentWatch();
+            resetPreviewSession();
+            handlePreviewError(previewDeadlineMessage(video));
+            return;
+        }
         boolean local = previewStreamLocal;
         Diag.log("play", "Prévia " + video.id + ": tentativa " + previewAttempt + " falhou ("
                 + (local ? "arquivo local" : "online") + ")");
@@ -2444,7 +2713,10 @@ public final class PlaybackService {
             resolveAndPlayPreview(video, previewGen.get(), previewAttempt + 1);
             return;
         }
-        handlePreviewError(previewRefused ? refusedPreviewMessage(video) : previewFailureMessage(video, false));
+        handlePreviewError(previewRefused ? refusedPreviewMessage(video)
+                : previewFroze ? frozenPreviewMessage(video)
+                : previewCircuitOpen ? circuitPreviewMessage(video)
+                : previewFailureMessage(video, false));
     }
 
     public void togglePreview() {
@@ -2485,6 +2757,10 @@ public final class PlaybackService {
         previewGen.incrementAndGet();
         stopPreviewWatch();
         stopPreviewDeadline();
+        stopPreviewContentWatch();
+        previewDeadlineAt = 0;
+        previewDeadlineHit = false;
+        previewError.set("");
         if (previewSession != null) {
             previewSession.stopAsync();
         }
@@ -2530,6 +2806,7 @@ public final class PlaybackService {
         // fila) e limpa o estado da prévia. Nada de stop e release em paralelo.
         resetPreviewSession();
         stopPreview();
+        previewError.set(message == null ? "" : message);
         onError.accept(message);
     }
 
@@ -2622,7 +2899,14 @@ public final class PlaybackService {
         long gen = showGen.incrementAndGet();
         stopShowWatch();
         stopQualityWatch();
+        stopShowContentWatch();
         showRequestedAt = System.nanoTime();
+        showDeadlineAt = StartDeadline.at(System.currentTimeMillis(), START_TOTAL_DEADLINE_MS).deadlineAt();
+        showDeadlineHit = false;
+        showFreezeReopens = 0;
+        showFroze = false;
+        showCircuitOpen = false;
+        showBuffering = false;
         showLoggedAttempt = -1;
         showFinishedHandled = false;
         showAttempt = 0;
@@ -2657,6 +2941,9 @@ public final class PlaybackService {
         showTotalBytes = 0;
         showBuffer.reset();
         showStatus.set("Preparando transmissão...");
+        // Prazo total do início (clique → primeiro quadro): vale para a escada
+        // inteira; vencido, o show desiste e mostra a falha na tela.
+        armShowDeadline(gen);
 
         // Abre a tela do show já no clique: enquanto o link é resolvido, o
         // telão entra em fullscreen e o vídeo começa assim que estiver pronto.
@@ -2814,12 +3101,20 @@ public final class PlaybackService {
                     relay = relay().open(stream, showRecovery(video, gen));
                 } catch (RuntimeException e) {
                     String why = messageOf(e);
+                    boolean circuit = e instanceof MediaRelay.CircuitOpenException;
                     Platform.runLater(() -> {
                         if (gen != showGen.get()) {
                             return;
                         }
                         Diag.log("play", "Show " + video.id + ": buffer local falhou: " + why);
-                        handleShowFailure("Não foi possível abrir o buffer local do vídeo.");
+                        if (circuit) {
+                            // Servidor de vídeo em descanso (disjuntor aberto): falha
+                            // rápida e a escada segue para outro formato/plano.
+                            showCircuitOpen = true;
+                            handleShowFailure(why);
+                        } else {
+                            handleShowFailure("Não foi possível abrir o buffer local do vídeo.");
+                        }
                     });
                     return;
                 }
@@ -2946,6 +3241,7 @@ public final class PlaybackService {
             }
             PlaybackEngine session = showSession;
             showFade.set(0);
+            showBuffering = false;
             boolean ok = session.play(source, volume, showStartMillis, showSeekStart);
             // O mudo é o que o operador deixou na aba "Ao vivo" (e fica salvo).
             session.setMute(showMuted.get());
@@ -2961,8 +3257,10 @@ public final class PlaybackService {
             if (mirrorVisible && !frameMode) {
                 startMirror(stream);
             }
+            showCircuitOpen = false; // o stream abriu: o servidor respondeu
             armShowWatchdog(gen, showAttempt, session);
             armQualityWatch(gen, showAttempt, session);
+            armShowContentWatch(gen, showAttempt, session);
             // O show está tocando: o próximo item da fila já pode ser pré-carregado.
             prefetchNextItem(playlist.currentIndex());
         } catch (RuntimeException e) {
@@ -2973,6 +3271,13 @@ public final class PlaybackService {
     private void failShow(String message) {
         showGen.incrementAndGet();
         stopShowWatch();
+        stopShowDeadline();
+        stopShowContentWatch();
+        Video failed = showVideo.get();
+        showDeadlineAt = 0;
+        showDeadlineHit = false;
+        showFroze = false;
+        showCircuitOpen = false;
         showAttempt = 0;
         showAccess = 0;
         showRefused = false;
@@ -2996,8 +3301,18 @@ public final class PlaybackService {
         clearShowImages();
         releaseShowSessions();
         if (showWindow != null) {
-            showWindow.hide();
+            if (showWindow.isShowing()) {
+                // Falha visível (Fase D): o telão continua na tela com o aviso do
+                // que aconteceu, em vez de sumir (preto) sem explicação. O ESC
+                // ou o "Encerrar show" fecham.
+                showWindow.showFailure("Não foi possível tocar",
+                        failed == null ? "" : failed.displayTitle(), message,
+                        "Pressione ESC ou use “Encerrar show” na tela do operador para fechar.");
+            } else {
+                showWindow.hide();
+            }
         }
+        showStatus.set("Falha ao tocar: " + message);
         Diag.log("play", "Show encerrado com erro: " + message);
         onError.accept(message);
     }
@@ -3032,6 +3347,14 @@ public final class PlaybackService {
         }
         showFailureAttempt = showAttempt;
         stopShowWatch();
+        if (showDeadlineHit) {
+            // Prazo total de início esgotado: não tenta mais nada, mostra a falha.
+            Diag.log("play", "Show " + video.id + ": prazo de início esgotado — desistindo");
+            stopShowDeadline();
+            stopShowContentWatch();
+            failShow(showDeadlineMessage(video));
+            return;
+        }
         Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + message);
         if (frameStarved()) {
             fallbackFromFrameMode(video, message);
@@ -3075,7 +3398,10 @@ public final class PlaybackService {
             return;
         }
         if (canRetryOnline(video)) {
-            failShow(showRefused ? refusedFailureMessage(video) : onlineFailureMessage(video));
+            failShow(showRefused ? refusedFailureMessage(video)
+                    : showFroze ? frozenFailureMessage(video)
+                    : showCircuitOpen ? circuitFailureMessage(video)
+                    : onlineFailureMessage(video));
             return;
         }
         failShow(message);
@@ -3086,8 +3412,11 @@ public final class PlaybackService {
         liveFrames.clear();
         showFrames.clear();
         mirrorFrames.clear();
-        if (showWindow != null && showWindow.imageView() != null) {
-            showWindow.imageView().setImage(null);
+        if (showWindow != null) {
+            showWindow.clearFailure();
+            if (showWindow.imageView() != null) {
+                showWindow.imageView().setImage(null);
+            }
         }
         if (showMirrorImageView != null) {
             showMirrorImageView.setImage(null);
@@ -3185,6 +3514,49 @@ public final class PlaybackService {
         showStatus.set("Reabrindo o arquivo...");
         resetShowSessions();
         resolveShow(video, gen, showAttempt);
+    }
+
+    /** Título entre aspas do vídeo para as mensagens de falha ("o vídeo" quando não há). */
+    private static String videoTitle(Video video) {
+        return video == null || video.displayTitle() == null || video.displayTitle().isBlank()
+                ? "o vídeo" : "“" + video.displayTitle() + "”";
+    }
+
+    /** Prazo total de início esgotado na prévia (Fase D). */
+    private static String previewDeadlineMessage(Video video) {
+        return "A prévia de " + videoTitle(video) + " não começou a tocar em "
+                + StartDeadline.describe(START_TOTAL_DEADLINE_MS) + ". Tente de novo ou baixe o vídeo pela Fila.";
+    }
+
+    /** Prazo total de início esgotado no show (Fase D). */
+    private static String showDeadlineMessage(Video video) {
+        return "O vídeo " + videoTitle(video) + " não começou a tocar em "
+                + StartDeadline.describe(START_TOTAL_DEADLINE_MS)
+                + ". Tente de novo ou baixe o vídeo pela Fila para tocar do arquivo baixado.";
+    }
+
+    /** O vídeo congelou no meio e não voltou a tocar na prévia (Fase D). */
+    private static String frozenPreviewMessage(Video video) {
+        return "A prévia de " + videoTitle(video) + " travou no meio e não voltou a tocar. "
+                + "Tente de novo ou baixe o vídeo pela Fila.";
+    }
+
+    /** O vídeo congelou no meio e não voltou a tocar no show (Fase D). */
+    private static String frozenFailureMessage(Video video) {
+        return "O vídeo " + videoTitle(video) + " travou no meio e não voltou a tocar. "
+                + "Tente de novo ou baixe o vídeo pela Fila para tocar do arquivo baixado.";
+    }
+
+    /** O servidor de vídeo está em descanso (disjuntor aberto) — show (Fase D). */
+    private static String circuitFailureMessage(Video video) {
+        return "Não foi possível tocar " + videoTitle(video) + ": o servidor de vídeo falhou várias vezes seguidas "
+                + "e ficou em descanso por alguns instantes. Tente de novo em instantes ou baixe o vídeo pela Fila.";
+    }
+
+    /** O servidor de vídeo está em descanso (disjuntor aberto) — prévia (Fase D). */
+    private static String circuitPreviewMessage(Video video) {
+        return "A prévia de " + videoTitle(video) + " não tocou: o servidor de vídeo falhou várias vezes seguidas "
+                + "e ficou em descanso por alguns instantes. Tente de novo em instantes ou baixe o vídeo pela Fila.";
     }
 
     /** Mensagem para o operador quando o vídeo não toca online (nunca baixamos sozinhos). */
@@ -3320,6 +3692,7 @@ public final class PlaybackService {
             return;
         }
         showFinishedHandled = true;
+        stopShowContentWatch();
         Video ended = showVideo.get();
         long at = showTime.get();
         long length = showLength.get();
@@ -3473,6 +3846,13 @@ public final class PlaybackService {
         showGen.incrementAndGet();
         stopShowWatch();
         stopQualityWatch();
+        stopShowDeadline();
+        stopShowContentWatch();
+        showDeadlineAt = 0;
+        showDeadlineHit = false;
+        showFroze = false;
+        showCircuitOpen = false;
+        showFreezeReopens = 0;
         showAttempt = 0;
         showFailureAttempt = -1;
         // Solta os players do show e do espelho antes de esconder a janela; o
@@ -3855,6 +4235,11 @@ public final class PlaybackService {
     /** Texto exibido no overlay de carregamento da prévia. */
     public StringProperty previewStatusProperty() {
         return previewStatus;
+    }
+
+    /** Texto da falha visível da prévia (vazio quando não há falha) — Fase D. */
+    public StringProperty previewErrorProperty() {
+        return previewError;
     }
 
     public BooleanProperty previewPlayingProperty() {

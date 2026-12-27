@@ -110,6 +110,12 @@ public final class MainWindow {
             if (modalLayer.isVisible()) {
                 hideModal();
                 event.consume();
+            } else if (ctx.playback.showFailureShowing()) {
+                // Aviso de falha no telão (Fase D): o ESC na tela do operador
+                // fecha o telão, como o "Encerrar show" (o foco do teclado pode
+                // estar aqui, não na tela do show).
+                ctx.playback.dismissShowFailure();
+                event.consume();
             } else if ("player".equals(currentKey) && ctx.playback.showActiveProperty().get()) {
                 // Na aba "Ao vivo", ESC encerra o show — o mesmo que o botão
                 // "Encerrar show" (e o ESC na própria tela do show).

@@ -1,6 +1,7 @@
 package br.com.palco.media.relay;
 
 import br.com.palco.media.ResolvedStream;
+import br.com.palco.media.resilience.HostCircuit;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -44,6 +45,8 @@ public final class MediaRelay implements AutoCloseable {
     private final PrefetchCache prefetch;
     private final BufferStore buffers;
     private final br.com.palco.cache.MediaCache cache;
+    /** Disjuntores por servidor de vídeo (Fase D): um servidor que falha seguido descansa por um tempo. */
+    private final HostCircuit hostCircuit;
     private final Map<String, RelaySession> sessions = new ConcurrentHashMap<>();
     private final AtomicLong seq = new AtomicLong();
     private final int port;
@@ -69,7 +72,20 @@ public final class MediaRelay implements AutoCloseable {
      */
     public MediaRelay(Path tmpDir, java.util.function.Predicate<String> keepBuffer,
                       br.com.palco.cache.MediaCache cache) throws IOException {
+        this(tmpDir, keepBuffer, cache, new HostCircuit());
+    }
+
+    /**
+     * Relay com disjuntores próprios por servidor de vídeo (Fase D): quando um
+     * servidor não entrega os primeiros bytes várias vezes seguidas, o
+     * disjuntor dele abre e as próximas aberturas naquele servidor falham na
+     * hora com {@link CircuitOpenException} — sem repetir a espera — até o
+     * descanso vencer.
+     */
+    public MediaRelay(Path tmpDir, java.util.function.Predicate<String> keepBuffer,
+                      br.com.palco.cache.MediaCache cache, HostCircuit hostCircuit) throws IOException {
         this.cache = cache;
+        this.hostCircuit = hostCircuit == null ? new HostCircuit() : hostCircuit;
         this.dir = tmpDir.resolve("relay");
         Files.createDirectories(dir);
         cleanDir(dir);
@@ -90,6 +106,42 @@ public final class MediaRelay implements AutoCloseable {
     /** Pré-carga do próximo item da fila (primeiros bytes já em disco). */
     public PrefetchCache prefetch() {
         return prefetch;
+    }
+
+    /** Disjuntores por servidor de vídeo (diagnóstico e testes). */
+    public HostCircuit hostCircuit() {
+        return hostCircuit;
+    }
+
+    /**
+     * O servidor de vídeo do link está em descanso (disjuntor aberto): o relay
+     * não tenta de novo agora. {@link #retryAfterMs()} diz quanto falta.
+     */
+    public static final class CircuitOpenException extends RuntimeException {
+        private final String host;
+        private final int failures;
+        private final long retryAfterMs;
+
+        CircuitOpenException(String host, int failures, long retryAfterMs) {
+            super("O servidor de vídeo (" + host + ") falhou " + failures
+                    + (failures == 1 ? " vez seguida" : " vezes seguidas") + " e está em descanso; nova tentativa em "
+                    + Math.max(1, (retryAfterMs + 999) / 1000) + " s.");
+            this.host = host;
+            this.failures = failures;
+            this.retryAfterMs = Math.max(0, retryAfterMs);
+        }
+
+        public String host() {
+            return host;
+        }
+
+        public int failures() {
+            return failures;
+        }
+
+        public long retryAfterMs() {
+            return retryAfterMs;
+        }
     }
 
     /** Buffers guardados dos vídeos da Fila (tocar de novo sem baixar tudo). */
@@ -120,6 +172,13 @@ public final class MediaRelay implements AutoCloseable {
             throw new IllegalArgumentException("stream remoto sem endereço de vídeo");
         }
         List<String> audioUrls = stream.hasAudio() ? RelayTrack.candidatesFor(stream, true) : List.of();
+        // Fase D: servidor de vídeo em descanso (disjuntor aberto) falha na hora,
+        // sem abrir buffer nem repetir a espera de rede.
+        if (!hostCircuit.allows(videoUrls.get(0))) {
+            String host = HostCircuit.hostOf(videoUrls.get(0));
+            throw new CircuitOpenException(host, hostCircuit.failures(videoUrls.get(0)),
+                    hostCircuit.retryAfterMs(videoUrls.get(0)));
+        }
         String cacheKey = stream.cacheKey();
         Path seedVideo = null;
         Path seedAudio = null;
@@ -184,6 +243,7 @@ public final class MediaRelay implements AutoCloseable {
         try {
             video = new RelayTrack("vídeo", false, videoUrls, videoHeaders,
                     dir.resolve(id + "-v.bin"), recovery, seedVideo, knownVideoTotal);
+            video.setCircuit(hostCircuit);
             RelayTrack audio = null;
             if (!audioUrls.isEmpty()) {
                 try {
@@ -193,6 +253,7 @@ public final class MediaRelay implements AutoCloseable {
                     video.close();
                     throw e;
                 }
+                audio.setCircuit(hostCircuit);
             }
             RelaySession session = new RelaySession(id, prefix + "v", video, audio == null ? null : prefix + "a", audio,
                     () -> sessions.remove(id), cacheKey, buffers, lease);
