@@ -233,6 +233,8 @@ public final class PreviewModal extends VBox {
                 // prévia (fica sincronizado com a prévia), em vez de voltar ao início.
                 ctx.playback.playOnShow(v, previewStartPosition());
                 host.hideModal();
+                // Leva o operador para a aba "Ao vivo" para acompanhar o telão.
+                host.navigate("player");
             }
         });
         sendToShowButton.disableProperty().bind(Bindings.createBooleanBinding(

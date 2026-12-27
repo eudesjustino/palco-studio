@@ -79,8 +79,15 @@ public final class QueueView extends VBox {
         summary.getStyleClass().add("section-subtitle");
 
         playButton = Ui.button("Tocar sequência", "cast", "btn", "btn-primary");
-        playButton.setOnAction(event -> ctx.playback.playQueue());
-        Ui.tooltip(playButton, "Iniciar a fila na tela do show, a partir do primeiro vídeo");
+        playButton.setOnAction(event -> {
+            boolean hasItems = !ctx.playlist.items().isEmpty();
+            ctx.playback.playQueue();
+            if (hasItems) {
+                // Leva o operador para a aba "Ao vivo" para acompanhar o telão.
+                host.navigate("player");
+            }
+        });
+        Ui.tooltip(playButton, "Iniciar a fila na tela do show, a partir do primeiro vídeo (abre a aba Ao vivo)");
 
         linkButton = Ui.button("Adicionar vídeo", "plus", "btn", "btn-soft");
         linkButton.setOnAction(event -> openLinkDialog());
@@ -318,7 +325,11 @@ public final class QueueView extends VBox {
         });
 
         Button show = Ui.iconButton("cast", "Tocar agora na tela do show", "btn", "btn-primary", "btn-icon", "btn-small");
-        show.setOnAction(event -> ctx.playback.startShowAt(index));
+        show.setOnAction(event -> {
+            ctx.playback.startShowAt(index);
+            // Leva o operador para a aba "Ao vivo" para acompanhar o telão.
+            host.navigate("player");
+        });
 
         Button copyLink = Ui.iconButton("link", "Copiar link do vídeo", "btn", "btn-ghost", "btn-icon", "btn-small");
         copyLink.setOnAction(event -> {

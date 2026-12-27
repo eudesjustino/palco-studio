@@ -130,6 +130,14 @@ Validação no sandbox — teste massivo no app real (Linux aarch64, Xvfb 1600×
 - **Build**: `mvn -q -o test` → 132 testes, 0 falhas; `mvn -q -o -DskipTests package -Djavafx.platform=linux-aarch64` → `target/palco-studio-1.0.0.jar` 4.869.200 B.
 - **Documentação**: README, ARQUITETURA, LEIA-ME-WINDOWS/LINUX e este arquivo. A release v1.0.0 continua **em espera** — só é recriada com autorização do usuário.
 
+### v1.0.0 — rodada 12 (27/12/2026): “Tocar no show” leva o operador para a aba Ao vivo
+
+Pedido do usuário: "ao clicar em 'tocar no show' alem de toca na tela de show é direcionado para tela do ao vivo para acompanhar o que esta sendo mostrado".
+
+- Todos os pontos que iniciam o show levam a janela do operador para a aba **Ao vivo** (`host.navigate("player")`): o botão **Tocar no show** dos cartões da busca (`VideoCard`), o **Tocar no Show** do modal de prévia (depois de fechar o modal, mantendo o show do ponto da prévia), o botão de show de cada linha da Fila (`QueueView`) e o **Tocar sequência** (só quando há itens na fila; fila vazia continua só mostrando o aviso). Os botões do próprio Ao vivo (tocar/retomar) não mudam.
+- Verificado no app real: Fila → cast do item FLAKY → show abriu (988 ms) e, ao voltar para o operador, a aba Ao vivo estava ativa com o espelho do telão e os controles; Fila → Prévia (EXPIRE2, 92 ms) → "Tocar no Show" no modal → modal fechou, show abriu do ponto da prévia (676 ms) e a aba Ao vivo ficou ativa mostrando o vídeo em 0:16.
+- Suíte: 153 testes, 0 falhas.
+
 ### v1.0.0 — rodada 11 (27/12/2026): splash com progresso real — etapa atual, porcentagem e barra que anda
 
 Pedidos do usuário: "Splash Screen fica travado a barra devemos [mostrar] o que esta sendo carregado e o progresso da barra" e "troque o texto 'videos para telão da igreja' para 'videos do youtube para igreja'".

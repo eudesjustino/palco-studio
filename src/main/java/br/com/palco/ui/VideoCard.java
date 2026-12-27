@@ -139,8 +139,13 @@ public final class VideoCard extends HBox {
         Ui.tooltip(previewButton, "Tocar só na tela do operador para conferir");
 
         Button showButton = Ui.button("Tocar no show", "cast", "btn", "btn-primary", "btn-compact");
-        showButton.setOnAction(event -> ctx.playback.playOnShow(video));
-        Ui.tooltip(showButton, "Tocar agora na tela do show (fullscreen)");
+        showButton.setOnAction(event -> {
+            ctx.playback.playOnShow(video);
+            // Além de tocar no telão, leva o operador para a aba "Ao vivo" para
+            // acompanhar o que está sendo mostrado.
+            host.navigate("player");
+        });
+        Ui.tooltip(showButton, "Tocar agora na tela do show (fullscreen) e abrir a aba Ao vivo");
 
         queueButton = Ui.button("Fila", "plus", "btn", "btn-ghost", "btn-compact");
         queueButton.setOnAction(event -> {
