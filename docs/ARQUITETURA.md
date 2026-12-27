@@ -197,7 +197,7 @@ A busca fica em memória (não é persistida). A fila é persistida em `queue.js
 
 ## 9. Testes
 
-`mvn test` executa 146 testes JUnit 5:
+`mvn test` executa 153 testes JUnit 5:
 
 - `AppPathsTest` (3): diretórios via propriedades, pasta de downloads padrão/override e pasta do dia.
 - `SettingsStoreTest` (7): padrões (avanço automático desligado), salvar/recarregar, `validate()`, arquivo corrompido, `replace`, migração de arquivo antigo (revisão).
@@ -215,6 +215,8 @@ A busca fica em memória (não é persistida). A fila é persistida em `queue.js
 - `RelayResilienceTest` (15): Fases 1 e 2 da robustez online com servidores falsos — hedge (2 servidores, mesma URL, início < 1 s com o hedge padrão, pré-carga não segura o buffer), troca de endereço (403, queda no meio, áudio), sonda do fim do arquivo (416) sem matar o download, re-resolução no meio continua do ponto (e falha sem travar), pré-carga (abre na hora, descartada se o total muda), velocidade e buffer à frente.
 - `RelayStressTest` (9): fuzz com injeção de falhas por semente (oráculo = arquivo original byte a byte, 24 iterações × 4 perfis de falha: recusa 403/503, link expirado com alternativo, queda de conexão periódica, expiração no meio), 3 leitores em paralelo, seeks durante a leitura, fechar no meio do download, 25 ciclos sem vazamento de arquivo/descritor, abrir no meio da pré-carga e as 3 regressões da rodada 10 (seek para o início com link expirado, 403 do alternativo não vence o principal bom, pedido após erro fatal responde 503 na hora).
 - `PropertyInvariantsTest` (5): invariantes da escada de qualidade (220 alturas), do seletor de formato alternativo (300 alturas × 2 modos), fuzz de `YouTubeLinks.extractVideoId` (1.500 entradas), fila e configurações corrompidas (60 + 60 arquivos aleatórios e um JSON torto).
+- `BootProgressBarTest` (5): começa em 0%, metade do progresso = metade da barra, arredondamento da porcentagem, limites (negativo/NaN → 0, acima de 1 → 1) e a barra nunca sai do trilho em 161 valores.
+- `AppContextBootProgressTest` (2): cria o `AppContext` de verdade em pasta temporária e confere que as 9 etapas do boot chegam em ordem, com texto e fração crescentes, terminando em 0,30 "Serviços prontos"; e que criar sem splash não falha.
 - `PlaylistServiceTest` (8): deduplicação, `playNow`, inserção após o atual, remoção, movimentação, limpeza, índice inválido, título personalizado.
 - `SearchServiceTest` (3): primeira página com `hasMore`, segunda página com o índice seguinte, consulta vazia.
 - `YouTubeLinksTest` (2): extração de id de links do YouTube e rejeição de links inválidos.

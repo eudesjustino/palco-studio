@@ -3,24 +3,15 @@ package br.com.palco;
 import br.com.palco.core.AppSettings;
 import br.com.palco.core.UiWatchdog;
 import br.com.palco.ui.MainWindow;
+import br.com.palco.ui.SplashScreen;
 import javafx.animation.PauseTransition;
 import javafx.application.Application;
 import javafx.application.Platform;
-import javafx.geometry.Insets;
-import javafx.geometry.Pos;
 import javafx.geometry.Rectangle2D;
 import javafx.scene.Scene;
-import javafx.scene.control.Label;
 import javafx.scene.image.Image;
-import javafx.scene.image.ImageView;
-import javafx.scene.layout.Region;
-import javafx.scene.layout.StackPane;
-import javafx.scene.layout.VBox;
-import javafx.scene.paint.Color;
-import javafx.scene.text.Font;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
-import javafx.stage.StageStyle;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -37,11 +28,17 @@ import java.util.List;
  * é enviado a ela.
  */
 public class PalcoApp extends Application {
+    /** Espera entre mostrar a etapa no splash e começar o trabalho dela (deixa o quadro ser pintado). */
+    private static final double PAINT_DELAY_MS = 35;
+
     private AppContext ctx;
     private MainWindow window;
-    private Stage splashStage;
-    private Label splashStatus;
+    private SplashScreen splash;
     private long bootStartNanos;
+
+    /** Etapa curta do carregamento da interface: de "from" até "to", com o que está sendo feito. */
+    private record BootStep(double from, double to, String message, Runnable work) {
+    }
 
     @Override
     public void start(Stage stage) {
@@ -49,24 +46,21 @@ public class PalcoApp extends Application {
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> logError(error));
         try {
             loadFonts();
-            showSplash();
+            splash = new SplashScreen();
+            splash.show();
+            splash.progress(0.04, "Carregando fontes e ícones…");
         } catch (Throwable t) {
             t.printStackTrace();
         }
-        // A criação dos serviços (leitura de configurações, índices e player)
+        // A criação dos serviços (leitura de configurações, fila e player)
         // acontece fora da thread JavaFX para o splash continuar visível e
         // animado enquanto o app carrega.
         Thread.ofVirtual().name("palco-boot").start(() -> {
             try {
-                AppContext created = AppContext.create();
+                AppContext created = AppContext.create(this::splashProgress);
                 Platform.runLater(() -> {
                     ctx = created;
-                    splashStatus("Preparando a interface...");
-                    try {
-                        buildMain(stage);
-                    } catch (Throwable t) {
-                        failBoot(t);
-                    }
+                    runSteps(stage, uiSteps(stage));
                 });
             } catch (Throwable t) {
                 Platform.runLater(() -> failBoot(t));
@@ -74,14 +68,62 @@ public class PalcoApp extends Application {
         });
     }
 
-    private void buildMain(Stage stage) {
-        splashStatus("Carregando o player de vídeo...");
-        window = new MainWindow(ctx, stage);
+    private void splashProgress(double fraction, String message) {
+        SplashScreen current = splash;
+        if (current != null) {
+            current.progress(fraction, message);
+        }
+    }
+
+    /**
+     * Etapas do carregamento da interface. Cada uma roda numa ida própria à
+     * thread do JavaFX: entre uma e outra a thread volta ao laço de eventos, o
+     * splash é pintado e a barra de progresso anda — a barra não fica parada
+     * durante todo o carregamento.
+     */
+    private List<BootStep> uiSteps(Stage stage) {
+        return List.of(
+                new BootStep(0.30, 0.50, "Montando a janela do operador…", () -> window = new MainWindow(ctx, stage)),
+                new BootStep(0.50, 0.72, "Carregando o player de vídeo (VLC)…", () -> window.attachPlayback()),
+                new BootStep(0.72, 0.84, "Aplicando o tema e os ajustes…", () -> prepareWindow(stage)),
+                new BootStep(0.84, 0.97, "Abrindo a janela…", stage::show),
+                new BootStep(0.97, 1.00, "Pronto", () -> afterShown(stage)));
+    }
+
+    private void runSteps(Stage stage, List<BootStep> steps) {
+        if (steps.isEmpty()) {
+            return;
+        }
+        BootStep step = steps.get(0);
+        splashProgress(step.from(), step.message());
+        // O trabalho só começa depois que o JavaFX pintou a barra e a mensagem
+        // desta etapa (um ou dois quadros): sem essa espera o trabalho pesado
+        // (o VLC, o show() da janela) bloquearia a thread antes do desenho e o
+        // splash ficaria parado na etapa anterior.
+        PauseTransition paint = new PauseTransition(javafx.util.Duration.millis(PAINT_DELAY_MS));
+        paint.setOnFinished(event -> {
+            try {
+                step.work().run();
+            } catch (Throwable t) {
+                failBoot(t);
+                return;
+            }
+            splashProgress(step.to(), step.message());
+            runSteps(stage, steps.subList(1, steps.size()));
+        });
+        paint.play();
+    }
+
+    /** Cena, tema, ícone, tamanho e posição da janela do operador (trabalho leve, sem abrir ainda). */
+    private void prepareWindow(Stage stage) {
         Scene scene = new Scene(window.getRoot(), 1440, 900);
         var css = getClass().getResource("/br/com/palco/ui/app.css");
         if (css != null) {
             scene.getStylesheets().add(css.toExternalForm());
         }
+        // Fundo escuro desde o primeiro quadro: sem isto a janela pisca branca
+        // antes de o CSS ser aplicado.
+        scene.setFill(javafx.scene.paint.Color.web("#080A0F"));
         stage.setScene(scene);
         stage.setTitle("Palco Studio");
         try (InputStream icon = getClass().getResourceAsStream("/br/com/palco/ui/icon.png")) {
@@ -110,8 +152,10 @@ public class PalcoApp extends Application {
             window.showWindow().hide();
             Platform.exit();
         });
+    }
 
-        stage.show();
+    /** Depois que a janela do operador aparece: fecha o splash, liga o vigia e o trabalho de fundo. */
+    private void afterShown(Stage stage) {
         closeSplash();
         // Vigia da thread da interface: registra no log quando (e onde) ela trava.
         UiWatchdog.start();
@@ -123,7 +167,10 @@ public class PalcoApp extends Application {
         settle.play();
         System.out.println("[Palco] Pronto em " + (System.nanoTime() - bootStartNanos) / 1_000_000 + " ms");
 
+        AppSettings settings = ctx.settings();
         if (settings.operatorMaximized) {
+            List<Screen> screens = Screen.getScreens();
+            int operatorIndex = Math.max(0, Math.min(settings.operatorScreen, screens.size() - 1));
             // Em alguns gerenciadores de janelas o pedido de maximizar feito
             // antes/junto com o show() é ignorado; reforça no próximo pulse e,
             // se ainda assim não maximizar, ocupa os limites visíveis do monitor.
@@ -149,101 +196,11 @@ public class PalcoApp extends Application {
         }
     }
 
-    // ------------------------------------------------------------ splash screen
-
-    /**
-     * Tela de abertura: janela sem moldura, no tema escuro do app, com o ícone,
-     * o nome, uma barra de progresso animada e a etapa atual do carregamento.
-     */
-    private void showSplash() {
-        ImageView logo = new ImageView();
-        try (InputStream in = getClass().getResourceAsStream("/br/com/palco/ui/icon.png")) {
-            if (in != null) {
-                Image image = new Image(in, 108, 108, true, true);
-                logo.setImage(image);
-            }
-        } catch (Exception ignored) {
-            // logo é opcional
-        }
-
-        Label title = new Label("Palco Studio");
-        title.setStyle("-fx-font-family: 'Inter'; -fx-font-size: 30px; -fx-font-weight: 800; -fx-text-fill: #F4F6FB;");
-        Label subtitle = new Label("Vídeos para o telão da igreja");
-        subtitle.setStyle("-fx-font-family: 'Inter'; -fx-font-size: 13px; -fx-text-fill: #8E99B0;");
-
-        // Barra de progresso indeterminada própria (trilho escuro + brilho laranja
-        // que vai e volta), no mesmo tom dos botões do app.
-        Region track = new Region();
-        track.setPrefSize(300, 6);
-        track.setMinSize(300, 6);
-        track.setMaxSize(300, 6);
-        track.setStyle("-fx-background-color: #1B2233; -fx-background-radius: 6;");
-        Region sweep = new Region();
-        sweep.setPrefSize(110, 6);
-        sweep.setMinSize(110, 6);
-        sweep.setMaxSize(110, 6);
-        sweep.setStyle("-fx-background-color: linear-gradient(to right, #FF5A4F, #FF9A6A); -fx-background-radius: 6;");
-        sweep.setTranslateX(-110);
-        StackPane bar = new StackPane(track, sweep);
-        bar.setAlignment(Pos.CENTER_LEFT);
-        bar.setMinSize(300, 6);
-        bar.setMaxSize(300, 6);
-        bar.setClip(new javafx.scene.shape.Rectangle(300, 6) {{
-            setArcWidth(12);
-            setArcHeight(12);
-        }});
-        javafx.animation.TranslateTransition slide = new javafx.animation.TranslateTransition(
-                javafx.util.Duration.millis(1100), sweep);
-        slide.setFromX(-110);
-        slide.setToX(300);
-        slide.setInterpolator(javafx.animation.Interpolator.EASE_BOTH);
-        slide.setCycleCount(javafx.animation.Animation.INDEFINITE);
-        slide.setAutoReverse(true);
-        slide.play();
-
-        splashStatus = new Label("Carregando...");
-        splashStatus.setStyle("-fx-font-family: 'Inter'; -fx-font-size: 12px; -fx-text-fill: #A9B3C6;");
-
-        VBox card = new VBox(12, logo, title, subtitle, bar, splashStatus);
-        card.setAlignment(Pos.CENTER);
-        card.setPadding(new Insets(34, 48, 30, 48));
-        card.setMaxSize(460, 320);
-        card.setStyle("-fx-background-color: #111521; -fx-background-radius: 20;"
-                + " -fx-border-color: #1F2738; -fx-border-radius: 20; -fx-border-width: 1;");
-
-        StackPane pane = new StackPane(card);
-        pane.setStyle("-fx-background-color: #080A0F;");
-        pane.setPadding(new Insets(10));
-
-        Stage splash = new Stage(StageStyle.UNDECORATED);
-        splash.initOwner(null);
-        splash.setTitle("Palco Studio · carregando");
-        splash.setResizable(false);
-        splash.setAlwaysOnTop(true);
-        Scene scene = new Scene(pane, 480, 340);
-        scene.setFill(Color.web("#080A0F"));
-        splash.setScene(scene);
-        Rectangle2D screen = Screen.getPrimary().getBounds();
-        splash.setX(screen.getMinX() + (screen.getWidth() - 480) / 2.0);
-        splash.setY(screen.getMinY() + (screen.getHeight() - 340) / 2.0);
-        splashStage = splash;
-        splash.show();
-    }
-
-    private void splashStatus(String message) {
-        if (splashStatus != null) {
-            splashStatus.setText(message);
-        }
-    }
-
     private void closeSplash() {
-        if (splashStage != null) {
-            try {
-                splashStage.hide();
-            } catch (Exception ignored) {
-            }
-            splashStage = null;
-            splashStatus = null;
+        SplashScreen current = splash;
+        splash = null;
+        if (current != null) {
+            current.close();
         }
     }
 
@@ -268,7 +225,7 @@ public class PalcoApp extends Application {
         for (String font : fonts) {
             try (InputStream in = getClass().getResourceAsStream("/br/com/palco/ui/fonts/" + font)) {
                 if (in != null) {
-                    Font.loadFont(in, 12);
+                    javafx.scene.text.Font.loadFont(in, 12);
                 }
             } catch (Exception ignored) {
                 // usa a fonte padrão do sistema como alternativa

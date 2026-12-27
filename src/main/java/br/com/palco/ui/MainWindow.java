@@ -69,6 +69,7 @@ public final class MainWindow {
     private final Label warningLabel = new Label();
 
     private String currentKey = "search";
+    private boolean playbackAttached;
 
     public MainWindow(AppContext ctx, Stage stage) {
         this.ctx = ctx;
@@ -118,10 +119,6 @@ public final class MainWindow {
         registerView("search", searchView);
         registerView("player", playerView);
 
-        // Cria os players VLC sobre as superfícies JavaFX: prévia do operador,
-        // espelho do show (tela Ao vivo) e tela do show em fullscreen.
-        ctx.playback.attach(previewModal.imageView(), playerView.mirrorImageView(), showWindow);
-
         toastLayer.setAlignment(Pos.TOP_RIGHT);
         toastLayer.setPadding(new Insets(18, 22, 0, 0));
         toastLayer.setSpacing(10);
@@ -149,11 +146,25 @@ public final class MainWindow {
 
         updateShowPill();
 
+        navigate("search");
+    }
+
+    /**
+     * Cria os players VLC sobre as superfícies JavaFX: prévia do operador,
+     * espelho do show (tela Ao vivo) e tela do show em fullscreen. Fica fora
+     * do construtor para o splash mostrar "Carregando o player de vídeo (VLC)…"
+     * e deixar a barra de progresso andar entre as etapas do carregamento.
+     * Deve ser chamado uma vez, na thread do JavaFX.
+     */
+    public void attachPlayback() {
+        if (playbackAttached) {
+            return;
+        }
+        playbackAttached = true;
+        ctx.playback.attach(previewModal.imageView(), playerView.mirrorImageView(), showWindow);
         if (!ctx.playback.vlcAvailable()) {
             showVlcWarning(ctx.playback.vlcError());
         }
-
-        navigate("search");
     }
 
     public StackPane getRoot() {

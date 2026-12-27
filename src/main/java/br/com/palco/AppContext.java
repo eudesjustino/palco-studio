@@ -42,39 +42,47 @@ public final class AppContext implements AutoCloseable {
     public final LocalApiServer apiServer;
     private final InnerTubeSearchProvider innerTubeSearch;
 
-    private AppContext(AppPaths paths) {
+    private AppContext(AppPaths paths, BootProgress progress) {
         this.paths = paths;
         try {
+            progress.update(0.06, "Criando as pastas do aplicativo…");
             paths.createDirectories();
         } catch (IOException e) {
             throw new IllegalStateException("Não foi possível criar os diretórios do app em " + paths.dataDir(), e);
         }
         // Log de diagnóstico da reprodução (logs/palco.log).
         Diag.init(paths.logsDir());
+        progress.update(0.08, "Lendo as configurações…");
         this.mapper = new ObjectMapper().configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         this.settingsStore = new SettingsStore(paths.settingsFile(), mapper);
         this.ytDlp = new YtDlp(paths, settingsStore::settings);
         // Busca direta na API do YouTube (rápida); o yt-dlp entra como reserva.
+        progress.update(0.17, "Preparando a busca no YouTube…");
         YtDlpSearchProvider ytDlpSearch = new YtDlpSearchProvider(ytDlp, mapper);
         InnerTubeSearchProvider searchProvider = new InnerTubeSearchProvider(mapper, ytDlpSearch);
         this.innerTubeSearch = searchProvider;
         this.searchService = new SearchService(searchProvider, settingsStore::settings);
+        progress.update(0.24, "Carregando os downloads…");
         this.downloadStore = new DownloadStore(paths.downloadsIndex(), mapper);
         this.downloadService = new DownloadService(ytDlp, downloadStore, paths, settingsStore::settings);
         this.playlist = new PlaylistService();
         // A fila montada pelo operador fica salva em queue.json e volta na próxima abertura.
+        progress.update(0.25, "Restaurando a fila…");
         this.queueStore = new QueueStore(paths.queueFile(), mapper);
         int restored = queueStore.restore(playlist);
         if (restored > 0) {
             System.out.println("[Palco] Fila restaurada com " + restored + (restored == 1 ? " vídeo." : " vídeos."));
         }
         queueStore.attach(playlist);
+        progress.update(0.27, "Preparando o player…");
         this.streamResolver = new YtDlpStreamResolver(ytDlp, downloadStore, settingsStore::settings);
         this.playback = new PlaybackService(streamResolver, playlist, downloadStore,
                 settingsStore, settingsStore::settings, paths.appHome());
+        progress.update(0.28, "Preparando as miniaturas…");
         this.thumbnails = new ThumbnailService(paths.thumbnailsDir());
         // Miniaturas não ficam para sempre: limpeza por idade/tamanho ao iniciar e a cada 6 h.
         this.thumbnails.startMaintenance();
+        progress.update(0.29, "Preparando a API do plugin do navegador…");
         this.apiServer = new LocalApiServer(playlist, downloadStore, downloadService, streamResolver, playback,
                 thumbnails, mapper);
     }
@@ -107,7 +115,15 @@ public final class AppContext implements AutoCloseable {
     }
 
     public static AppContext create() {
-        return new AppContext(AppPaths.create());
+        return create(BootProgress.NONE);
+    }
+
+    /** Cria os serviços avisando o splash, etapa por etapa, o que está sendo carregado. */
+    public static AppContext create(BootProgress progress) {
+        BootProgress sink = progress == null ? BootProgress.NONE : progress;
+        AppContext context = new AppContext(AppPaths.create(), sink);
+        sink.update(0.30, "Serviços prontos");
+        return context;
     }
 
     public AppSettings settings() {
