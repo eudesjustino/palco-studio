@@ -32,6 +32,7 @@ public final class YtDlp {
     private final AppPaths paths;
     private final Supplier<AppSettings> settings;
     private final ProcessRunner runner = new ProcessRunner();
+    private final AutoCookies cookies;
 
     private volatile List<String> prefix;
     private volatile String version = "";
@@ -41,6 +42,17 @@ public final class YtDlp {
     public YtDlp(AppPaths paths, Supplier<AppSettings> settings) {
         this.paths = paths;
         this.settings = settings;
+        this.cookies = new AutoCookies(this, paths);
+    }
+
+    /** Arquivo de cookies automático do Palco (exportado do navegador padrão, sem configuração). */
+    public AutoCookies cookies() {
+        return cookies;
+    }
+
+    /** Reexporta os cookies do navegador padrão agora (usado quando o servidor recusa um link). */
+    public boolean refreshCookies() {
+        return cookies.refresh(true);
     }
 
     public synchronized void probe() {
@@ -108,6 +120,20 @@ public final class YtDlp {
     }
 
     public List<String> authOptions() {
+        List<String> legacy = legacyCookieOptions();
+        if (!legacy.isEmpty()) {
+            return legacy;
+        }
+        // Nada configurado à mão: usa o arquivo de cookies automático do Palco
+        // (exportado do navegador padrão, mantido em <pasta de dados>/cookies.txt).
+        return cookies.options();
+    }
+
+    /**
+     * Cookies configurados à mão (legado: arquivo próprio ou navegador informado
+     * nas configurações). Vazio = usar o modo automático do Palco.
+     */
+    private List<String> legacyCookieOptions() {
         List<String> options = new ArrayList<>();
         AppSettings s = settings.get();
         if (s == null) {
@@ -642,16 +668,32 @@ public final class YtDlp {
     }
 
     /**
-     * Cookies do navegador padrão do computador. Só é usado quando o YouTube pede
-     * verificação anti-bot e o operador não configurou cookies próprios.
+     * Cookies do navegador padrão do computador, usados quando o YouTube pede
+     * verificação anti-bot e o operador não configurou cookies próprios: primeiro
+     * o arquivo de cookies automático do Palco (reexportado do navegador se
+     * estiver velho); se não houver, o próprio navegador direto.
      */
     public List<String> autoCookieOptions() {
-        if (!authOptions().isEmpty()) {
+        if (!legacyCookieOptions().isEmpty()) {
             return List.of();
+        }
+        cookies.ensureFresh();
+        List<String> auto = cookies.options();
+        if (!auto.isEmpty()) {
+            return auto;
         }
         return DefaultBrowser.detect()
                 .map(browser -> List.of("--cookies-from-browser", browser))
                 .orElse(List.of());
+    }
+
+    /**
+     * Reexporta os cookies do navegador e devolve os argumentos de autenticação
+     * atualizados (para repetir uma chamada que falhou por verificação/recusa).
+     */
+    public List<String> refreshCookieOptions() {
+        refreshCookies();
+        return authOptions();
     }
 
     /** Texto de erro do yt-dlp que indica verificação anti-bot / login exigido pelo YouTube. */
@@ -731,9 +773,8 @@ public final class YtDlp {
         String text = raw == null ? "" : raw.trim();
         String lower = text.toLowerCase(Locale.ROOT);
         if (lower.contains("sign in to confirm") || lower.contains("not a bot") || lower.contains("confirm you’re not a bot")) {
-            return "O YouTube pediu uma verificação anti-bot. O Palco já tentou usar os cookies do navegador padrão; "
-                    + "entre no YouTube por esse navegador e tente de novo, ou configure “Cookies do navegador” "
-                    + "(ex.: chrome ou firefox) / um arquivo cookies.txt em Administração → Avançado.";
+            return "O YouTube pediu uma verificação anti-bot. O Palco já usou os cookies do seu navegador padrão "
+                    + "automaticamente; entre no YouTube por esse navegador (com a conta conectada) e tente de novo.";
         }
         if (lower.contains("this live stream recording is not available")) {
             return "Esta transmissão ao vivo não está mais disponível.";

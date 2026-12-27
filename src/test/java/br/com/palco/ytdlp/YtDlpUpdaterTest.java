@@ -71,18 +71,34 @@ class YtDlpUpdaterTest {
     }
 
     @Test
-    void cookiesAutomaticosSoEntramQuandoNaoHaConfiguracao() {
-        AppSettings settings = new AppSettings();
-        YtDlp ytDlp = new YtDlp(AppPaths.create(), () -> settings);
-        assertTrue(ytDlp.authOptions().isEmpty());
-        // Sem cookies configurados, o Palco tenta o navegador padrão detectado (se houver).
-        List<String> auto = ytDlp.autoCookieOptions();
-        assertTrue(auto.isEmpty() || (auto.size() == 2 && auto.get(0).equals("--cookies-from-browser")));
+    void cookiesAutomaticosSoEntramQuandoNaoHaConfiguracao(@TempDir Path temp) throws Exception {
+        String oldData = System.getProperty("palco.dataDir");
+        String oldHome = System.getProperty("palco.home");
+        try {
+            System.setProperty("palco.dataDir", temp.resolve("dados").toString());
+            System.setProperty("palco.home", temp.resolve("app").toString());
+            AppSettings settings = new AppSettings();
+            YtDlp ytDlp = new YtDlp(AppPaths.create(), () -> settings);
+            assertTrue(ytDlp.authOptions().isEmpty(), "sem arquivo automático e sem configuração: nada de cookies");
 
-        settings.cookiesFromBrowser = "firefox";
-        assertEquals(List.of("--cookies-from-browser", "firefox"), ytDlp.authOptions());
-        // Já configurado: não tenta o navegador padrão por cima.
-        assertTrue(ytDlp.autoCookieOptions().isEmpty());
+            // Com o arquivo de cookies automático do Palco (exportado do navegador padrão),
+            // ele é usado em todas as chamadas — sem o operador configurar nada.
+            Path file = ytDlp.cookies().file();
+            java.nio.file.Files.createDirectories(file.getParent());
+            java.nio.file.Files.writeString(file, "# Netscape HTTP Cookie File\n"
+                    + ".youtube.com\tTRUE\t/\tTRUE\t0\tPREF\tf6=1\n");
+            assertEquals(List.of("--cookies", file.toString()), ytDlp.authOptions());
+            assertEquals(List.of("--cookies", file.toString()), ytDlp.autoCookieOptions());
+
+            // Configuração manual (legado) continua tendo prioridade.
+            settings.cookiesFromBrowser = "firefox";
+            assertEquals(List.of("--cookies-from-browser", "firefox"), ytDlp.authOptions());
+            // Já configurado: não tenta o navegador padrão por cima.
+            assertTrue(ytDlp.autoCookieOptions().isEmpty());
+        } finally {
+            restore("palco.dataDir", oldData);
+            restore("palco.home", oldHome);
+        }
     }
 
     @Test

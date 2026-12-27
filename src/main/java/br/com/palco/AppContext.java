@@ -100,9 +100,14 @@ public final class AppContext implements AutoCloseable {
         Thread.ofVirtual().name("palco-ytdlp-probe").start(ytDlp::probe);
         Thread.ofVirtual().name("palco-dl-sweep").start(downloadStore::cleanupLeftovers);
         Thread.ofVirtual().name("palco-plugin-api").start(() -> applyPluginSettings(settings()));
+        // Arquivo de cookies automático do Palco: exporta os cookies do navegador
+        // padrão para <pasta de dados>/cookies.txt (o operador não configura nada).
+        // Roda antes da pré-carga para o primeiro link já sair com os cookies.
+        Thread.ofVirtual().name("palco-cookies").start(() -> ytDlp.cookies().ensureFresh());
         // Já deixa o primeiro vídeo da fila pronto: o primeiro clique em Prévia
         // ou no show abre sem esperar o yt-dlp.
         Thread.ofVirtual().name("palco-prefetch-fila").start(() -> {
+            ytDlp.cookies().ensureFresh();
             if (!playlist.items().isEmpty()) {
                 streamResolver.prefetch(playlist.items().get(0));
             }

@@ -1,20 +1,27 @@
 package br.com.palco.media;
 
 import br.com.palco.core.AppSettings;
+import br.com.palco.core.Diag;
 import br.com.palco.core.ProcessRunner;
 import br.com.palco.core.ProcessResult;
 import br.com.palco.domain.DownloadRecord;
 import br.com.palco.domain.Video;
 import br.com.palco.download.DownloadStore;
 import br.com.palco.ytdlp.YtDlp;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
@@ -41,6 +48,18 @@ import java.util.function.Supplier;
  * guardados no {@link ResolvedStream}: se o servidor recusar o principal
  * (403/410) ou a conexão cair, o relay troca para o alternativo sem trocar de
  * formato nem de qualidade.</p>
+ *
+ * <p>Junto com cada endereço, o resolvedor lê o {@code http_headers} do formato
+ * que o yt-dlp escolheu ({@code --print}) e os guarda no {@link ResolvedStream}:
+ * o relay e a pré-carga repetem esses cabeçalhos (o User-Agent do cliente do
+ * YouTube, por exemplo) ao pedir os bytes, em vez de mandar sempre um Chrome de
+ * computador. O googlevideo confere o User-Agent com o cliente que pediu o link
+ * e responde 403 quando não bate.</p>
+ *
+ * <p>Um {@link AccessPlan} permite repetir a resolução renovando os cookies do
+ * navegador (arquivo automático do Palco) ou pedindo outro cliente do YouTube
+ * ({@code --extractor-args youtube:player_client=…}), quando o servidor recusa
+ * o link.</p>
  */
 public final class YtDlpStreamResolver implements StreamResolver {
     private static final long CACHE_TTL_MS = Duration.ofMinutes(8).toMillis();
@@ -50,15 +69,31 @@ public final class YtDlpStreamResolver implements StreamResolver {
     /** Executor das chamadas em paralelo (threads virtuais). */
     private static final ExecutorService PARALLEL = Executors.newVirtualThreadPerTaskExecutor();
 
+    /** Marcas das linhas de saída do yt-dlp ({@code --print}). */
+    static final String URL_TAG = "PALCOURL";
+    static final String HDR_TAG = "PALCOHDR";
+    static final String FMTS_TAG = "PALCOFMTS";
+
+    private static final ObjectMapper JSON = new ObjectMapper();
+    /** Cabeçalhos que não são repetidos (o relay manda os seus: Range, Accept-Encoding; o resto é proibido pelo HttpClient). */
+    private static final Set<String> SKIP_HEADERS = Set.of("host", "content-length", "connection", "upgrade",
+            "expect", "range", "accept-encoding");
+
+    /** O que uma chamada ao yt-dlp devolveu: URLs e os cabeçalhos HTTP de cada faixa. */
+    record FormatResult(List<String> urls, Map<String, String> videoHeaders, Map<String, String> audioHeaders) {
+        static final FormatResult EMPTY = new FormatResult(List.of(), Map.of(), Map.of());
+    }
+
     private record CachedUrls(String mediaUrl, String audioUrl, long totalBytes, long resolvedAt,
-                              List<String> mediaAlternates, List<String> audioAlternates) {
+                              List<String> mediaAlternates, List<String> audioAlternates,
+                              Map<String, String> mediaHeaders, Map<String, String> audioHeaders) {
         boolean valid() {
             return System.currentTimeMillis() - resolvedAt < CACHE_TTL_MS;
         }
 
         ResolvedStream toStream(Video video, String cacheKey) {
             return new ResolvedStream(mediaUrl, audioUrl, null, video.title, totalBytes, cacheKey,
-                    mediaAlternates, audioAlternates);
+                    mediaAlternates, audioAlternates, mediaHeaders, audioHeaders);
         }
     }
 
@@ -87,12 +122,12 @@ public final class YtDlpStreamResolver implements StreamResolver {
 
     @Override
     public ResolvedStream resolve(Video video) {
-        return resolveInternal(video, false, () -> false, 0);
+        return resolveInternal(video, false, () -> false, 0, AccessPlan.STANDARD);
     }
 
     @Override
     public ResolvedStream resolve(Video video, BooleanSupplier cancelled) {
-        return resolveInternal(video, false, cancelled, 0);
+        return resolveInternal(video, false, cancelled, 0, AccessPlan.STANDARD);
     }
 
     /**
@@ -103,21 +138,32 @@ public final class YtDlpStreamResolver implements StreamResolver {
      */
     @Override
     public ResolvedStream resolveCompatible(Video video) {
-        return resolveInternal(video, true, () -> false, 0);
+        return resolveInternal(video, true, () -> false, 0, AccessPlan.STANDARD);
     }
 
     @Override
     public ResolvedStream resolveCompatible(Video video, BooleanSupplier cancelled) {
-        return resolveInternal(video, true, cancelled, 0);
+        return resolveInternal(video, true, cancelled, 0, AccessPlan.STANDARD);
+    }
+
+    @Override
+    public ResolvedStream resolveCompatible(Video video, BooleanSupplier cancelled, AccessPlan plan) {
+        return resolveInternal(video, true, cancelled, 0, plan);
     }
 
     /** Qualidade limitada a {@code maxHeight} pixels (qualidade adaptativa do show/prévia). */
     @Override
     public ResolvedStream resolveQuality(Video video, int maxHeight, BooleanSupplier cancelled) {
-        return resolveInternal(video, false, cancelled, Math.max(144, maxHeight));
+        return resolveInternal(video, false, cancelled, Math.max(144, maxHeight), AccessPlan.STANDARD);
     }
 
-    private ResolvedStream resolveInternal(Video video, boolean compatible, BooleanSupplier cancelled, int maxHeightOverride) {
+    @Override
+    public ResolvedStream resolveQuality(Video video, int maxHeight, BooleanSupplier cancelled, AccessPlan plan) {
+        return resolveInternal(video, false, cancelled, Math.max(144, maxHeight), plan);
+    }
+
+    private ResolvedStream resolveInternal(Video video, boolean compatible, BooleanSupplier cancelled, int maxHeightOverride,
+                                           AccessPlan plan) {
         if (cancelled.getAsBoolean()) {
             throw new ProcessRunner.CancelledException();
         }
@@ -135,11 +181,14 @@ public final class YtDlpStreamResolver implements StreamResolver {
             return ResolvedStream.local(Path.of(local.get().path), video.title);
         }
 
+        AccessPlan p = plan == null ? AccessPlan.STANDARD : plan;
         int maxHeight = maxHeightOverride > 0 ? maxHeightOverride : settings.get().maxHeight;
-        String key = cacheKey(video.id, maxHeight, compatible);
-        CachedUrls cached = cache.get(key);
-        if (cached != null && cached.valid()) {
-            return cached.toStream(video, key);
+        String key = cacheKey(video.id, maxHeight, compatible) + (p.standard() ? "" : "@" + p.slug());
+        if (p.standard()) {
+            CachedUrls cached = cache.get(key);
+            if (cached != null && cached.valid()) {
+                return cached.toStream(video, key);
+            }
         }
 
         Pending created = new Pending();
@@ -149,10 +198,15 @@ public final class YtDlpStreamResolver implements StreamResolver {
             return awaitShared(existing.future);
         }
         try {
+            if (p.refreshCookies()) {
+                // Plano de recusa: reexporta os cookies do navegador antes de pedir o link.
+                Diag.log("ytdlp", "Vídeo " + video.id + ": renovando os cookies do navegador antes de resolver de novo");
+                ytDlp.refreshCookies();
+            }
             // Só cancela o processo do yt-dlp se este pedido foi descartado e
             // ninguém mais está esperando pela mesma resolução.
             BooleanSupplier cancelProcess = () -> cancelled.getAsBoolean() && created.waiters.get() <= 1;
-            ResolvedStream stream = resolveRemote(video, maxHeight, key, compatible, cancelProcess);
+            ResolvedStream stream = resolveRemote(video, maxHeight, key, compatible, cancelProcess, p);
             created.future.complete(stream);
             return stream;
         } catch (RuntimeException e) {
@@ -192,6 +246,142 @@ public final class YtDlpStreamResolver implements StreamResolver {
         }
         return "bv*[height<=" + maxHeight + "][ext=webm]+ba[ext=webm]"
                 + "/bv*[height<=" + maxHeight + "][ext=mp4]+ba[ext=m4a]";
+    }
+
+    /**
+     * Argumentos do yt-dlp para obter as URLs e os cabeçalhos HTTP do formato
+     * escolhido: {@code --print} de cada formato selecionado (a URL e o
+     * {@code http_headers} em JSON; no DASH, {@code requested_formats} traz as
+     * duas faixas na ordem vídeo, áudio). {@code --print} já implica simular
+     * (não baixa nada).
+     */
+    static List<String> formatArgs(String format, AccessPlan plan) {
+        List<String> args = new ArrayList<>();
+        args.add("-f");
+        args.add(format);
+        args.add("--print");
+        args.add(URL_TAG + " %(url)s");
+        args.add("--print");
+        args.add(HDR_TAG + " %(http_headers)j");
+        args.add("--print");
+        args.add(FMTS_TAG + " %(requested_formats)j");
+        args.add("--no-warnings");
+        args.add("--no-playlist");
+        args.add("--socket-timeout");
+        args.add("10");
+        if (plan != null && plan.customClient()) {
+            args.add("--extractor-args");
+            args.add("youtube:player_client=" + plan.playerClient());
+        }
+        return args;
+    }
+
+    /**
+     * Lê a saída do yt-dlp: as linhas marcadas ({@link #URL_TAG}, {@link #HDR_TAG},
+     * {@link #FMTS_TAG}) dão as URLs e os cabeçalhos; se não houver marcação
+     * (saída antiga, só com URLs), usa as linhas {@code http(s)} como antes.
+     */
+    static FormatResult parseFormatOutput(String stdout) {
+        if (stdout == null || stdout.isBlank()) {
+            return FormatResult.EMPTY;
+        }
+        List<String> urls = new ArrayList<>();
+        Map<String, String> videoHeaders = Map.of();
+        Map<String, String> audioHeaders = Map.of();
+        for (String raw : stdout.lines().toList()) {
+            String line = raw == null ? "" : raw.trim();
+            if (line.startsWith(URL_TAG + " ")) {
+                String value = line.substring(URL_TAG.length() + 1).trim();
+                if (isHttp(value) && urls.isEmpty()) {
+                    urls.add(value);
+                }
+            } else if (line.startsWith(HDR_TAG + " ")) {
+                Map<String, String> h = parseHeaders(line.substring(HDR_TAG.length() + 1).trim());
+                if (!h.isEmpty() && videoHeaders.isEmpty()) {
+                    videoHeaders = h;
+                }
+            } else if (line.startsWith(FMTS_TAG + " ")) {
+                List<String> fu = new ArrayList<>();
+                List<Map<String, String>> fh = new ArrayList<>();
+                parseFormats(line.substring(FMTS_TAG.length() + 1).trim(), fu, fh);
+                if (!fu.isEmpty()) {
+                    urls = fu;
+                    if (!fh.isEmpty() && !fh.get(0).isEmpty()) {
+                        videoHeaders = fh.get(0);
+                    }
+                    if (fh.size() > 1 && !fh.get(1).isEmpty()) {
+                        audioHeaders = fh.get(1);
+                    }
+                }
+            }
+        }
+        if (urls.isEmpty()) {
+            for (String raw : stdout.lines().toList()) {
+                String line = raw == null ? "" : raw.trim();
+                if (isHttp(line)) {
+                    urls.add(line);
+                }
+            }
+        }
+        return new FormatResult(List.copyOf(urls), videoHeaders, audioHeaders);
+    }
+
+    private static boolean isHttp(String s) {
+        return s != null && (s.startsWith("http://") || s.startsWith("https://"));
+    }
+
+    /** {@code requested_formats} em JSON: a URL e os cabeçalhos de cada faixa (vídeo, áudio). */
+    private static void parseFormats(String json, List<String> urls, List<Map<String, String>> headers) {
+        if (json == null || json.isBlank() || "NA".equalsIgnoreCase(json) || "None".equalsIgnoreCase(json)) {
+            return;
+        }
+        try {
+            JsonNode root = JSON.readTree(json);
+            if (root == null || !root.isArray()) {
+                return;
+            }
+            for (JsonNode node : root) {
+                if (urls.size() >= 2) {
+                    break;
+                }
+                String url = node.path("url").asText("");
+                if (!isHttp(url)) {
+                    continue;
+                }
+                urls.add(url);
+                headers.add(headersOf(node.path("http_headers")));
+            }
+        } catch (Exception ignored) {
+            // JSON inesperado: segue sem cabeçalhos (o relay usa os padrão)
+        }
+    }
+
+    /** {@code http_headers} em JSON (objeto nome → valor). */
+    static Map<String, String> parseHeaders(String json) {
+        if (json == null || json.isBlank() || "NA".equalsIgnoreCase(json) || "None".equalsIgnoreCase(json)) {
+            return Map.of();
+        }
+        try {
+            return headersOf(JSON.readTree(json));
+        } catch (Exception e) {
+            return Map.of();
+        }
+    }
+
+    private static Map<String, String> headersOf(JsonNode node) {
+        if (node == null || !node.isObject()) {
+            return Map.of();
+        }
+        Map<String, String> out = new LinkedHashMap<>();
+        node.fields().forEachRemaining(e -> {
+            String name = e.getKey() == null ? "" : e.getKey().trim();
+            String value = e.getValue() == null || e.getValue().isNull() ? "" : e.getValue().asText("");
+            if (name.isEmpty() || value.isEmpty() || SKIP_HEADERS.contains(name.toLowerCase(Locale.ROOT))) {
+                return;
+            }
+            out.put(name, value);
+        });
+        return out.isEmpty() ? Map.of() : Collections.unmodifiableMap(out);
     }
 
     /**
@@ -236,7 +426,7 @@ public final class YtDlpStreamResolver implements StreamResolver {
     }
 
     private ResolvedStream resolveRemote(Video video, int maxHeight, String key, boolean compatible,
-                                         BooleanSupplier cancelled) {
+                                         BooleanSupplier cancelled, AccessPlan plan) {
         // Prioriza um único arquivo MP4 progressivo (áudio + vídeo): abre muito
         // mais rápido do que baixar vídeo e áudio em conexões separadas.
         String format = formatSelector(maxHeight, compatible);
@@ -245,15 +435,16 @@ public final class YtDlpStreamResolver implements StreamResolver {
 
         // O endereço alternativo é pedido em paralelo: não atrasa o principal e
         // só é esperado um instante depois que o principal já respondeu.
-        CompletableFuture<List<String>> altFuture = CompletableFuture.supplyAsync(() -> {
+        CompletableFuture<FormatResult> altFuture = CompletableFuture.supplyAsync(() -> {
             try {
-                return runFormat(video, altFormat, cancelled);
+                return runFormat(video, altFormat, cancelled, plan);
             } catch (RuntimeException e) {
-                return List.<String>of();
+                return FormatResult.EMPTY;
             }
         }, PARALLEL);
 
-        List<String> urls = runFormat(video, format, cancelled);
+        FormatResult main = runFormat(video, format, cancelled, plan);
+        List<String> urls = main.urls();
         if (urls.isEmpty()) {
             altFuture.cancel(true);
             throw new StreamResolutionException("Não foi possível obter um link de vídeo para “" + video.title + "”.");
@@ -264,13 +455,13 @@ public final class YtDlpStreamResolver implements StreamResolver {
 
         List<String> mediaAlt = new ArrayList<>();
         List<String> audioAlt = new ArrayList<>();
-        List<String> altUrls = List.of();
+        FormatResult alt = FormatResult.EMPTY;
         try {
             // A espera pelo alternativo é contada do INÍCIO da resolução (ele já
             // roda em paralelo com o principal): o tempo total não passa do
             // principal + o que sobrou da janela.
             long left = ALTERNATE_GRACE_MS - (System.nanoTime() - startedAt) / 1_000_000;
-            altUrls = altFuture.get(Math.max(0, left), TimeUnit.MILLISECONDS);
+            alt = altFuture.get(Math.max(0, left), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             altFuture.cancel(true);
         } catch (InterruptedException e) {
@@ -279,6 +470,7 @@ public final class YtDlpStreamResolver implements StreamResolver {
         } catch (ExecutionException e) {
             // sem alternativos: segue com o principal
         }
+        List<String> altUrls = alt.urls();
         // Só aproveita o alternativo se a estrutura for a mesma (arquivo único
         // nos dois, ou DASH com vídeo + áudio nos dois) — misturar os dois
         // perderia o áudio ou o duplicaria.
@@ -290,23 +482,34 @@ public final class YtDlpStreamResolver implements StreamResolver {
                 audioAlt.add(altUrls.get(1));
             }
         }
+        Diag.log("ytdlp", "Vídeo " + video.id + ": link resolvido com o User-Agent do cliente "
+                + shortUserAgent(main.videoHeaders()) + (plan.standard() ? "" : " — " + plan.label()));
         CachedUrls entry = new CachedUrls(mediaUrl, audioUrl, totalBytes, System.currentTimeMillis(),
-                List.copyOf(mediaAlt), List.copyOf(audioAlt));
+                List.copyOf(mediaAlt), List.copyOf(audioAlt), main.videoHeaders(), main.audioHeaders());
         cache.put(key, entry);
         return entry.toStream(video, key);
     }
 
-    /** Roda {@code yt-dlp -f <format> -g} e devolve as URLs (1 = arquivo único; 2 = vídeo e áudio DASH). */
-    private List<String> runFormat(Video video, String format, BooleanSupplier cancelled) {
-        List<String> args = new ArrayList<>();
-        args.add("-f");
-        args.add(format);
-        args.add("-g");
-        args.add("--no-warnings");
-        args.add("--no-playlist");
-        args.add("--socket-timeout");
-        args.add("10");
+    /** User-Agent (curto) para o log, ou "padrão" quando o yt-dlp não informou. */
+    static String shortUserAgent(Map<String, String> headers) {
+        if (headers == null || headers.isEmpty()) {
+            return "padrão (Chrome de computador)";
+        }
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if ("user-agent".equalsIgnoreCase(e.getKey())) {
+                String ua = e.getValue() == null ? "" : e.getValue().trim();
+                return ua.length() > 90 ? ua.substring(0, 90) + "…" : ua;
+            }
+        }
+        return "padrão (Chrome de computador)";
+    }
 
+    /**
+     * Roda o yt-dlp com o seletor de formato e devolve as URLs e os cabeçalhos
+     * de cada faixa (1 = arquivo único; 2 = vídeo e áudio DASH).
+     */
+    private FormatResult runFormat(Video video, String format, BooleanSupplier cancelled, AccessPlan plan) {
+        List<String> args = formatArgs(format, plan);
         List<String> auth = new ArrayList<>(ytDlp.authOptions());
         ProcessResult result = runResolve(args, auth, video.watchUrl(), cancelled);
         if (result.timedOut()) {
@@ -315,25 +518,26 @@ public final class YtDlpStreamResolver implements StreamResolver {
         if (!result.ok()) {
             String raw = result.stderr().isBlank() ? result.stdout() : result.stderr();
             // O YouTube às vezes exige verificação ("confirme que você não é um robô").
-            // Nesse caso repetimos uma vez usando os cookies do navegador padrão do computador.
-            List<String> auto = auth.isEmpty() ? ytDlp.autoCookieOptions() : List.of();
-            if (YtDlp.isBotCheck(raw) && !auto.isEmpty()) {
-                result = runResolve(args, auto, video.watchUrl(), cancelled);
-                if (result.timedOut()) {
-                    throw new StreamResolutionException("O YouTube demorou demais para liberar o vídeo. Tente novamente.");
-                }
-                if (!result.ok()) {
-                    raw = result.stderr().isBlank() ? result.stdout() : result.stderr();
+            // Nesse caso reexporta os cookies do navegador (arquivo automático) e repete uma vez.
+            if (YtDlp.isBotCheck(raw)) {
+                List<String> refreshed = ytDlp.refreshCookieOptions();
+                if (!refreshed.isEmpty() && !refreshed.equals(auth)) {
+                    result = runResolve(args, refreshed, video.watchUrl(), cancelled);
+                    if (result.timedOut()) {
+                        throw new StreamResolutionException("O YouTube demorou demais para liberar o vídeo. Tente novamente.");
+                    }
+                    if (!result.ok()) {
+                        raw = result.stderr().isBlank() ? result.stdout() : result.stderr();
+                        throw new StreamResolutionException(YtDlp.friendlyError(raw));
+                    }
+                } else {
                     throw new StreamResolutionException(YtDlp.friendlyError(raw));
                 }
             } else {
                 throw new StreamResolutionException(YtDlp.friendlyError(raw));
             }
         }
-        return result.stdout().lines()
-                .map(String::trim)
-                .filter(line -> line.startsWith("http://") || line.startsWith("https://"))
-                .toList();
+        return parseFormatOutput(result.stdout());
     }
 
     private ProcessResult runResolve(List<String> baseArgs, List<String> auth, String url, BooleanSupplier cancelled) {

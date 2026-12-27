@@ -145,14 +145,16 @@ public final class MediaRelay implements AutoCloseable {
         }
         String id = Long.toString(seq.incrementAndGet(), 36);
         String prefix = "http://127.0.0.1:" + port + "/r/" + id + "/";
+        Map<String, String> videoHeaders = headersFor(stream, false);
+        Map<String, String> audioHeaders = headersFor(stream, true);
         RelayTrack video = null;
         try {
-            video = new RelayTrack("vídeo", false, videoUrls, BROWSER_USER_AGENT, YOUTUBE_REFERRER,
+            video = new RelayTrack("vídeo", false, videoUrls, videoHeaders,
                     dir.resolve(id + "-v.bin"), recovery, seedVideo, knownVideoTotal);
             RelayTrack audio = null;
             if (!audioUrls.isEmpty()) {
                 try {
-                    audio = new RelayTrack("áudio", true, audioUrls, BROWSER_USER_AGENT, YOUTUBE_REFERRER,
+                    audio = new RelayTrack("áudio", true, audioUrls, audioHeaders,
                             dir.resolve(id + "-a.bin"), recovery, seedAudio, knownAudioTotal);
                 } catch (IOException e) {
                     video.close();
@@ -181,6 +183,38 @@ public final class MediaRelay implements AutoCloseable {
             Files.deleteIfExists(seed);
         } catch (IOException ignored) {
         }
+    }
+
+    /**
+     * Cabeçalhos HTTP que o relay (e a pré-carga) mandam ao servidor de vídeo
+     * para uma faixa: os mesmos que o yt-dlp usou para gerar o link
+     * ({@code http_headers} do formato — User-Agent do cliente do YouTube,
+     * Accept-Language, cabeçalhos do cliente…). Quando o stream não trouxe
+     * cabeçalhos (ou não trouxe User-Agent/Referer), completa com os padrão de
+     * navegador de computador, que era o comportamento antigo.
+     */
+    static Map<String, String> headersFor(ResolvedStream stream, boolean audio) {
+        Map<String, String> out = new java.util.LinkedHashMap<>();
+        Map<String, String> source = audio && stream != null && !stream.audioHeaders().isEmpty()
+                ? stream.audioHeaders()
+                : (stream == null ? Map.<String, String>of() : stream.mediaHeaders());
+        out.putAll(source);
+        boolean hasUa = false;
+        boolean hasReferer = false;
+        for (String name : out.keySet()) {
+            if ("user-agent".equalsIgnoreCase(name)) {
+                hasUa = true;
+            } else if ("referer".equalsIgnoreCase(name)) {
+                hasReferer = true;
+            }
+        }
+        if (!hasUa) {
+            out.put("User-Agent", BROWSER_USER_AGENT);
+        }
+        if (!hasReferer) {
+            out.put("Referer", YOUTUBE_REFERRER);
+        }
+        return java.util.Collections.unmodifiableMap(out);
     }
 
     private static long sizeOf(Path p) {

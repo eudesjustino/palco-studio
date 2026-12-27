@@ -10,6 +10,7 @@ import br.com.palco.media.relay.PrefetchCache;
 import br.com.palco.media.relay.RelaySession;
 import br.com.palco.media.relay.TrackRecovery;
 import br.com.palco.playlist.PlaylistService;
+import br.com.palco.ytdlp.YtDlp;
 import javafx.animation.Interpolator;
 import javafx.animation.KeyFrame;
 import javafx.animation.KeyValue;
@@ -202,6 +203,16 @@ public final class PlaybackService {
     /** Tentativa atual de reprodução da prévia e do show (ver MAX_ONLINE_ATTEMPTS). */
     private int previewAttempt;
     private int showAttempt;
+    /**
+     * Passo de acesso ao link em uso (0 = padrão; 1.. = {@link #accessPlans()}):
+     * avança quando o servidor de vídeo recusa o link (HTTP 403/410) — primeiro
+     * renovando os cookies do navegador, depois pedindo outro cliente do YouTube.
+     */
+    private int previewAccess;
+    private int showAccess;
+    /** A última falha do show/prévia foi recusa do servidor de vídeo (para a mensagem final). */
+    private boolean showRefused;
+    private boolean previewRefused;
     /** Última tentativa cuja falha já foi tratada (o VLC repete eventos de erro). */
     private int showFailureAttempt = -1;
     private boolean showStreamLocal;
@@ -1064,6 +1075,8 @@ public final class PlaybackService {
         previewFade.set(0);
         previewTotalBytes = 0;
         previewAttempt = 0;
+        previewAccess = 0;
+        previewRefused = false;
         previewLocalRetries = 0;
         previewStreamLocal = false;
         previewQualityHeight = initialQualityHeight();
@@ -1105,6 +1118,7 @@ public final class PlaybackService {
         armPreviewDeadline(gen, attempt);
         boolean compatible = attempt >= 1;
         int quality = previewQualityHeight > 0 ? previewQualityHeight : settings.get().maxHeight;
+        AccessPlan plan = accessPlan(previewAccess);
         // Se outro vídeo for pedido antes deste terminar, o yt-dlp é encerrado e
         // este pedido é descartado (vale sempre o pedido mais novo).
         java.util.function.BooleanSupplier cancelled = () -> gen != previewGen.get();
@@ -1112,15 +1126,21 @@ public final class PlaybackService {
         executor.submit(() -> {
             ResolvedStream stream;
             try {
-                stream = compatible ? resolver.resolveCompatible(video, cancelled)
-                        : resolver.resolveQuality(video, quality, cancelled);
+                stream = compatible ? resolver.resolveCompatible(video, cancelled, plan)
+                        : resolver.resolveQuality(video, quality, cancelled, plan);
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     if (gen != previewGen.get()) {
                         Diag.log("play", "Prévia " + video.id + ": pedido anterior descartado (outro vídeo foi pedido)");
                         return;
                     }
-                    Diag.log("play", "Prévia " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + messageOf(e));
+                    String msg = messageOf(e);
+                    Diag.log("play", "Prévia " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + msg);
+                    if (isLinkRefused(msg) && canRetryOnline(video) && previewAccess + 1 < accessSteps()) {
+                        previewRefused = true;
+                        retryPreviewWithNextAccess(video, msg);
+                        return;
+                    }
                     if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
                         // O seletor padrão não encontrou formato: vai direto ao compatível.
                         resolveAndPlayPreview(video, gen, MAX_ONLINE_ATTEMPTS - 1);
@@ -1176,6 +1196,14 @@ public final class PlaybackService {
                             return;
                         }
                         Diag.log("play", "Prévia " + video.id + ": servidor de vídeo recusou: " + why);
+                        boolean refused = isLinkRefused(why);
+                        if (refused) {
+                            previewRefused = true;
+                        }
+                        if (refused && canRetryOnline(video) && previewAccess + 1 < accessSteps()) {
+                            retryPreviewWithNextAccess(video, why);
+                            return;
+                        }
                         handlePreviewFailure();
                     });
                     return;
@@ -1262,6 +1290,7 @@ public final class PlaybackService {
         if (!ok) {
             handlePreviewFailure();
         } else {
+            previewRefused = false;
             previewResumeMillis = 0;
             if (resumeAt > 0) {
                 // Troca de formato/qualidade no meio do vídeo: continua do mesmo ponto.
@@ -2042,7 +2071,7 @@ public final class PlaybackService {
             resolver.invalidate(video.id);
             int quality = showQualityHeight > 0 ? showQualityHeight : settings.get().maxHeight;
             Diag.log("play", "Show " + video.id + ": re-resolvendo o vídeo (link recusado no meio da reprodução)");
-            return resolver.resolveQuality(video, quality, cancelled);
+            return resolver.resolveQuality(video, quality, cancelled, accessPlan(showAccess));
         };
     }
 
@@ -2052,7 +2081,7 @@ public final class PlaybackService {
             resolver.invalidate(video.id);
             int quality = previewQualityHeight > 0 ? previewQualityHeight : settings.get().maxHeight;
             Diag.log("play", "Prévia " + video.id + ": re-resolvendo o vídeo (link recusado no meio da reprodução)");
-            return resolver.resolveQuality(video, quality, cancelled);
+            return resolver.resolveQuality(video, quality, cancelled, accessPlan(previewAccess));
         };
     }
 
@@ -2110,6 +2139,33 @@ public final class PlaybackService {
      * o player e o cache e tenta a próxima forma; esgotadas as tentativas,
      * mostra o erro. O app nunca baixa o vídeo sozinho: download só pela Fila.
      */
+    /**
+     * O servidor de vídeo recusou o link (HTTP 403/410) ou o YouTube pediu
+     * verificação: repete a resolução da prévia com o próximo plano de acesso
+     * ({@link #accessPlans()}): primeiro os cookies do navegador renovados,
+     * depois outro cliente do YouTube. Mantém o formato e o ponto da prévia.
+     */
+    private void retryPreviewWithNextAccess(Video video, String why) {
+        previewAccess++;
+        AccessPlan plan = accessPlan(previewAccess);
+        long resumeAt = Math.max(previewStartPos, previewTime.get());
+        previewResumeMillis = resumeAt;
+        stopPreviewWatch();
+        resolver.invalidate(video.id);
+        Diag.log("play", "Prévia " + video.id + ": tentativa " + previewAttempt + " falhou — " + why
+                + "; tentando de novo com " + plan.label());
+        resetPreviewSession();
+        previewLoading.set(true);
+        previewPlaying.set(false);
+        previewStatus.set("Tentando de novo com " + plan.label() + "...");
+        previewTime.set(resumeAt);
+        previewLength.set(0);
+        previewBuffered.set(0);
+        previewTotalBytes = 0;
+        previewBuffer.reset();
+        resolveAndPlayPreview(video, previewGen.get(), previewAttempt);
+    }
+
     private void handlePreviewFailure() {
         Video video = previewVideo.get();
         if (video == null) {
@@ -2169,7 +2225,7 @@ public final class PlaybackService {
             resolveAndPlayPreview(video, previewGen.get(), previewAttempt + 1);
             return;
         }
-        handlePreviewError(previewFailureMessage(video, false));
+        handlePreviewError(previewRefused ? refusedPreviewMessage(video) : previewFailureMessage(video, false));
     }
 
     public void togglePreview() {
@@ -2350,6 +2406,8 @@ public final class PlaybackService {
         showLoggedAttempt = -1;
         showFinishedHandled = false;
         showAttempt = 0;
+        showAccess = 0;
+        showRefused = false;
         showSeekStart = false;
         showQualityHeight = initialQualityHeight();
         showQualityHeightProperty.set(showQualityHeight);
@@ -2413,25 +2471,34 @@ public final class PlaybackService {
     private void resolveShow(Video video, long gen, int attempt) {
         boolean compatible = attempt >= 1;
         int quality = showQualityHeight > 0 ? showQualityHeight : settings.get().maxHeight;
+        AccessPlan plan = accessPlan(showAccess);
         java.util.function.BooleanSupplier cancelled = () -> gen != showGen.get() || !showActive.get();
         executor.submit(() -> {
             ResolvedStream stream;
             try {
-                stream = compatible ? resolver.resolveCompatible(video, cancelled)
-                        : resolver.resolveQuality(video, quality, cancelled);
+                stream = compatible ? resolver.resolveCompatible(video, cancelled, plan)
+                        : resolver.resolveQuality(video, quality, cancelled, plan);
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     if (gen != showGen.get()) {
                         Diag.log("play", "Show " + video.id + ": pedido anterior descartado (outro vídeo foi pedido)");
                         return;
                     }
-                    Diag.log("play", "Show " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + messageOf(e));
+                    String msg = messageOf(e);
+                    Diag.log("play", "Show " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + msg);
+                    if (isLinkRefused(msg) && canRetryOnline(video) && showAccess + 1 < accessSteps()) {
+                        // O YouTube recusou o link (403/410) ou pediu verificação: renova os
+                        // cookies do navegador e, depois, tenta outro cliente do YouTube.
+                        showRefused = true;
+                        retryShowWithNextAccess(video, msg);
+                        return;
+                    }
                     if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
-                        handleShowFailure(messageOf(e), MAX_ONLINE_ATTEMPTS - 1, false);
+                        handleShowFailure(msg, MAX_ONLINE_ATTEMPTS - 1, false);
                         return;
                     }
                     // falha ao resolver o link não depende do modo de início (:start-time ou seek)
-                    handleShowFailure(messageOf(e), showAttempt + 1, false);
+                    handleShowFailure(msg, showAttempt + 1, false);
                 });
                 return;
             }
@@ -2468,6 +2535,14 @@ public final class PlaybackService {
                             return;
                         }
                         Diag.log("play", "Show " + video.id + ": servidor de vídeo recusou: " + why);
+                        boolean refused = isLinkRefused(why);
+                        if (refused) {
+                            showRefused = true;
+                        }
+                        if (refused && canRetryOnline(video) && showAccess + 1 < accessSteps()) {
+                            retryShowWithNextAccess(video, why);
+                            return;
+                        }
                         handleShowFailure("O servidor de vídeo recusou o link.");
                     });
                     return;
@@ -2489,11 +2564,44 @@ public final class PlaybackService {
         });
     }
 
+    /**
+     * O servidor de vídeo recusou o link (HTTP 403/410) ou o YouTube pediu
+     * verificação: repete a resolução com o próximo plano de acesso
+     * ({@link #accessPlans()}): primeiro os cookies do navegador renovados,
+     * depois outro cliente do YouTube. Mantém o mesmo formato (tentativa) e o
+     * ponto onde o show estava.
+     */
+    private void retryShowWithNextAccess(Video video, String why) {
+        showAccess++;
+        AccessPlan plan = accessPlan(showAccess);
+        long resumeAt = Math.max(showStartMillis, showTime.get());
+        showStartMillis = resumeAt;
+        showSeekStart = false;
+        showFailureAttempt = -1;
+        showFinishedHandled = false;
+        resolver.invalidate(video.id);
+        long gen = showGen.incrementAndGet();
+        Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + why
+                + "; tentando de novo com " + plan.label());
+        showLoading.set(true);
+        showPlaying.set(false);
+        showTime.set(resumeAt);
+        showLength.set(0);
+        showBuffered.set(0);
+        showTotalBytes = 0;
+        showTelemetry.set("");
+        showBuffer.reset();
+        showStatus.set("Tentando de novo com " + plan.label() + "...");
+        resetShowSessions();
+        resolveShow(video, gen, showAttempt);
+    }
+
     private void beginShowPlayback(long gen, ResolvedStream stream, RelaySession relay) {
         if (gen != showGen.get()) {
             closeRelay(relay);
             return;
         }
+        showRefused = false;
         AppSettings s = settings.get();
         showStreamLocal = stream.local();
         showStreamFile = stream.local() && showVideo.get() != null && showVideo.get().isLocalFile();
@@ -2560,6 +2668,8 @@ public final class PlaybackService {
         showGen.incrementAndGet();
         stopShowWatch();
         showAttempt = 0;
+        showAccess = 0;
+        showRefused = false;
         showFailureAttempt = -1;
         showActive.set(false);
         showLoading.set(false);
@@ -2659,7 +2769,7 @@ public final class PlaybackService {
             return;
         }
         if (canRetryOnline(video)) {
-            failShow(onlineFailureMessage(video));
+            failShow(showRefused ? refusedFailureMessage(video) : onlineFailureMessage(video));
             return;
         }
         failShow(message);
@@ -2799,6 +2909,69 @@ public final class PlaybackService {
         String msg = e.getMessage() == null ? "" : e.getMessage().toLowerCase(Locale.ROOT);
         return msg.contains("requested format is not available") || msg.contains("no video formats found")
                 || msg.contains("formato");
+    }
+
+    /**
+     * Planos de acesso tentados, nesta ordem, quando o servidor de vídeo recusa
+     * o link (HTTP 403/410) — além do acesso padrão (passo 0):
+     * <ol>
+     *   <li>renovar os cookies do navegador (arquivo automático do Palco) e resolver de novo;</li>
+     *   <li>outro cliente do YouTube: o conjunto padrão sem o cliente de TV
+     *       ({@code default,-tv_samsung}), que é o mais recusado pelo googlevideo;</li>
+     *   <li>cliente de navegador ({@code web_safari});</li>
+     *   <li>cliente móvel ({@code mweb}).</li>
+     * </ol>
+     */
+    static List<AccessPlan> accessPlans() {
+        return List.of(
+                AccessPlan.cookies(),
+                AccessPlan.client("default,-tv_samsung"),
+                AccessPlan.client("web_safari"),
+                AccessPlan.client("mweb"));
+    }
+
+    /** Plano do passo de acesso informado (0 = padrão; acima do total = o último). */
+    static AccessPlan accessPlan(int access) {
+        List<AccessPlan> plans = accessPlans();
+        if (access <= 0) {
+            return AccessPlan.STANDARD;
+        }
+        return plans.get(Math.min(access, plans.size()) - 1);
+    }
+
+    /** Quantos passos de acesso existem no total (o padrão + os alternativos). */
+    static int accessSteps() {
+        return accessPlans().size() + 1;
+    }
+
+    /**
+     * O texto indica que o servidor de vídeo recusou o link (HTTP 403/410) ou
+     * que o YouTube pediu verificação anti-bot? Nesses casos vale repetir a
+     * resolução com cookies renovados e outro cliente do YouTube.
+     */
+    static boolean isLinkRefused(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String t = text.toLowerCase(Locale.ROOT);
+        return t.contains("http 403") || t.contains("http 410") || t.contains("recusou o link")
+                || t.contains("forbidden") || t.contains("verificação anti-bot") || YtDlp.isBotCheck(text);
+    }
+
+    /** Mensagem final do show quando o YouTube recusou todos os links tentados. */
+    static String refusedFailureMessage(Video video) {
+        String title = video == null || video.displayTitle() == null || video.displayTitle().isBlank()
+                ? "o vídeo" : "“" + video.displayTitle() + "”";
+        return "O YouTube recusou o link de " + title + " (HTTP 403), mesmo depois de tentar com os cookies do "
+                + "navegador e com outros clientes. Baixe o vídeo pela Fila para tocar do arquivo baixado.";
+    }
+
+    /** Mensagem final da prévia quando o YouTube recusou todos os links tentados. */
+    static String refusedPreviewMessage(Video video) {
+        String title = video == null || video.displayTitle() == null || video.displayTitle().isBlank()
+                ? "o vídeo" : "“" + video.displayTitle() + "”";
+        return "O YouTube recusou o link de " + title + " (HTTP 403) na prévia, mesmo depois de tentar com os cookies "
+                + "do navegador e com outros clientes. Baixe o vídeo pela Fila para tocar do arquivo baixado.";
     }
 
     private void handleShowFinished() {

@@ -54,8 +54,6 @@ public final class AdminView extends VBox {
     private final Spinner<Integer> searchLimit = new Spinner<>();
     private final Spinner<Integer> fadeOutMs = new Spinner<>();
     private final Spinner<Integer> showStopFadeMs = new Spinner<>();
-    private final TextField cookiesBrowser = new TextField();
-    private final TextField cookiesFile = new TextField();
     private final TextField downloadDir = new TextField();
     private final ToggleSwitch pluginEnabled = new ToggleSwitch();
     private final TextField pluginPort = new TextField();
@@ -150,14 +148,11 @@ public final class AdminView extends VBox {
         pluginPort.getStyleClass().add("dialog-field");
         searchLimit.setPrefWidth(110);
 
-        for (TextField field : new TextField[]{cookiesBrowser, cookiesFile, downloadDir}) {
+        for (TextField field : new TextField[]{downloadDir}) {
             field.getStyleClass().add("palco-field");
             field.setPrefHeight(36);
         }
-        cookiesBrowser.setPromptText("ex.: chrome, firefox, edge, brave (vazio = desativado)");
-        cookiesFile.setPromptText("Caminho de um arquivo cookies.txt (opcional)");
         downloadDir.setPromptText("Padrão: pasta de dados do Palco");
-        HBox.setHgrow(cookiesFile, Priority.ALWAYS);
         HBox.setHgrow(downloadDir, Priority.ALWAYS);
 
         vlcStatus.getStyleClass().add("status-value");
@@ -480,9 +475,11 @@ public final class AdminView extends VBox {
 
     private VBox buildDependenciesPanel() {
         // O yt-dlp (caminho, versão e atualização) fica no painel "Binários do
-        // aplicativo", acima; aqui ficam só cookies, downloads e diagnóstico.
-        VBox panel = panel("Cookies, downloads e diagnóstico",
-                "Verificação do YouTube (cookies), pasta dos downloads e o estado do player e do plugin.");
+        // aplicativo", acima; aqui ficam só a busca, os downloads e o diagnóstico.
+        // Os cookies do YouTube são automáticos (o Palco mantém o próprio arquivo,
+        // exportado do navegador padrão): não há nada para configurar aqui.
+        VBox panel = panel("Busca, downloads e diagnóstico",
+                "Resultados da busca, pasta dos downloads e o estado do player e do plugin.");
 
         downloadDir.setPrefWidth(210);
         downloadDir.setMinWidth(140);
@@ -515,10 +512,6 @@ public final class AdminView extends VBox {
         panel.getChildren().addAll(
                 groupTitle("Busca"),
                 settingRow("Resultados por página", "Quantidade de vídeos em cada página da busca (4 a 50).", searchLimit),
-                groupTitle("Cookies e verificação do YouTube"),
-                settingRow("Cookies do navegador", "Se o YouTube pedir verificação anti-bot, informe o navegador (ex.: chrome, firefox, edge). "
-                        + "Em branco, o Palco usa automaticamente o navegador padrão do computador quando o YouTube pedir.", cookiesBrowser),
-                settingRow("Arquivo de cookies", "Alternativa ao navegador: caminho de um cookies.txt exportado.", cookiesFile),
                 groupTitle("Downloads"),
                 settingRow("Pasta de downloads", "Onde os vídeos baixados são salvos. Dentro dela o Palco cria uma pasta "
                         + "com a data do dia (ex.: 2026-12-25): os vídeos baixados no mesmo dia ficam juntos. "
@@ -531,7 +524,7 @@ public final class AdminView extends VBox {
         return panel;
     }
 
-    /** Título de grupo dentro de um painel da Administração (ex.: Busca, yt-dlp, Cookies, Downloads). */
+    /** Título de grupo dentro de um painel da Administração (ex.: Busca, Downloads, Diagnóstico). */
     private static Label groupTitle(String text) {
         Label label = new Label(text.toUpperCase(java.util.Locale.ROOT));
         label.getStyleClass().add("setting-group");
@@ -624,8 +617,6 @@ public final class AdminView extends VBox {
             searchLimit.getValueFactory().setValue(s.searchLimit);
             fadeOutMs.getValueFactory().setValue(s.fadeOutMs);
             showStopFadeMs.getValueFactory().setValue(s.showStopFadeMs);
-            cookiesBrowser.setText(s.cookiesFromBrowser);
-            cookiesFile.setText(s.cookiesFile);
             downloadDir.setText(s.downloadDir);
             pluginEnabled.setSelected(s.pluginEnabled);
             pluginPort.setText(String.valueOf(s.pluginPort));
@@ -654,8 +645,10 @@ public final class AdminView extends VBox {
         s.showStopFadeMs = showStopFadeMs.getValue();
         // O caminho do yt-dlp não é mais editado aqui (fica no painel de binários).
         s.ytDlpPath = current.ytDlpPath;
-        s.cookiesFromBrowser = cookiesBrowser.getText() == null ? "" : cookiesBrowser.getText().trim();
-        s.cookiesFile = cookiesFile.getText() == null ? "" : cookiesFile.getText().trim();
+        // Os cookies do YouTube são automáticos (arquivo próprio do Palco, exportado do
+        // navegador padrão): nada para o operador ajustar aqui.
+        s.cookiesFromBrowser = current.cookiesFromBrowser;
+        s.cookiesFile = current.cookiesFile;
         s.downloadDir = downloadDir.getText() == null ? "" : downloadDir.getText().trim();
         s.pluginEnabled = pluginEnabled.isSelected();
         s.pluginPort = parsePort(pluginPort.getText(), current.pluginPort);

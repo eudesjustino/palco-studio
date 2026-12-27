@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -98,8 +99,8 @@ final class RelayTrack implements AutoCloseable {
 
     private final String name;
     private final boolean audio;
-    private final String userAgent;
-    private final String referer;
+    /** Cabeçalhos HTTP repetidos em cada pedido ao servidor de vídeo (User-Agent do cliente do yt-dlp etc.). */
+    private final Map<String, String> headers;
     private final Path file;
     private final TrackRecovery recovery;
     private final Object lock = new Object();
@@ -145,12 +146,13 @@ final class RelayTrack implements AutoCloseable {
 
     /**
      * @param urls      endereços para o mesmo formato (o primeiro é o principal)
+     * @param headers   cabeçalhos HTTP do link (do {@code http_headers} do yt-dlp; vazio = padrão de navegador)
      * @param file      arquivo de cache da faixa
      * @param recovery  como pedir endereços novos no meio da reprodução (pode ser null)
      * @param seed      arquivo com os primeiros bytes já baixados (pré-carga), ou null
      * @param knownTotal tamanho total informado pela URL (0 se desconhecido)
      */
-    RelayTrack(String name, boolean audio, List<String> urls, String userAgent, String referer, Path file,
+    RelayTrack(String name, boolean audio, List<String> urls, Map<String, String> headers, Path file,
                TrackRecovery recovery, Path seed, long knownTotal) throws IOException {
         if (urls == null || urls.isEmpty()) {
             throw new IOException("faixa sem endereço");
@@ -158,8 +160,7 @@ final class RelayTrack implements AutoCloseable {
         this.name = name;
         this.audio = audio;
         this.urls = List.copyOf(urls);
-        this.userAgent = userAgent;
-        this.referer = referer;
+        this.headers = headersFor(headers);
         this.file = file;
         this.recovery = recovery;
         if (knownTotal > 0) {
@@ -553,17 +554,56 @@ final class RelayTrack implements AutoCloseable {
     }
 
     private HttpRequest request(String url, long start) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
-                .timeout(RESPONSE_TIMEOUT)
-                .header("User-Agent", userAgent)
-                .header("Accept", "*/*")
-                .header("Accept-Encoding", "identity")
-                .header("Range", "bytes=" + start + "-")
-                .GET();
-        if (referer != null && !referer.isBlank()) {
-            builder.header("Referer", referer);
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url)).timeout(RESPONSE_TIMEOUT).GET();
+        boolean accept = false;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            builder.header(e.getKey(), e.getValue());
+            if ("accept".equalsIgnoreCase(e.getKey())) {
+                accept = true;
+            }
         }
+        if (!accept) {
+            builder.header("Accept", "*/*");
+        }
+        builder.header("Accept-Encoding", "identity");
+        builder.header("Range", "bytes=" + start + "-");
         return builder.build();
+    }
+
+    /** Cabeçalhos que o pedido repete; o HttpClient não deixa definir Range/Accept-Encoding nem os proibidos. */
+    private static final java.util.Set<String> OWN_HEADERS = java.util.Set.of("host", "content-length", "connection",
+            "upgrade", "expect", "range", "accept-encoding");
+
+    /** Normaliza os cabeçalhos do link (sem os que o próprio pedido define) e garante User-Agent/Referer. */
+    static Map<String, String> headersFor(Map<String, String> source) {
+        Map<String, String> out = new java.util.LinkedHashMap<>();
+        if (source != null) {
+            for (Map.Entry<String, String> e : source.entrySet()) {
+                if (e.getKey() == null || e.getKey().isBlank() || e.getValue() == null || e.getValue().isBlank()) {
+                    continue;
+                }
+                if (OWN_HEADERS.contains(e.getKey().trim().toLowerCase(java.util.Locale.ROOT))) {
+                    continue;
+                }
+                out.put(e.getKey().trim(), e.getValue());
+            }
+        }
+        boolean ua = false;
+        boolean ref = false;
+        for (String name : out.keySet()) {
+            if ("user-agent".equalsIgnoreCase(name)) {
+                ua = true;
+            } else if ("referer".equalsIgnoreCase(name)) {
+                ref = true;
+            }
+        }
+        if (!ua) {
+            out.put("User-Agent", MediaRelay.BROWSER_USER_AGENT);
+        }
+        if (!ref) {
+            out.put("Referer", MediaRelay.YOUTUBE_REFERRER);
+        }
+        return java.util.Collections.unmodifiableMap(out);
     }
 
     private String urlAt(int index) {

@@ -42,6 +42,24 @@ public interface StreamResolver {
         return resolve(video, cancelled);
     }
 
+    /**
+     * Igual a {@link #resolveQuality(Video, int, BooleanSupplier)}, mas com um
+     * plano de acesso ao link: renovar os cookies do navegador e/ou pedir outro
+     * cliente do YouTube ({@code --extractor-args youtube:player_client=…}).
+     * É o que o Palco usa quando o servidor de vídeo recusa o link (HTTP 403/410).
+     * Implementações que não têm esses recursos ignoram o plano.
+     */
+    default ResolvedStream resolveQuality(Video video, int maxHeight, BooleanSupplier cancelled, AccessPlan plan)
+            throws StreamResolutionException {
+        return resolveQuality(video, maxHeight, cancelled);
+    }
+
+    /** Igual a {@link #resolveCompatible(Video, BooleanSupplier)}, com o plano de acesso ao link. */
+    default ResolvedStream resolveCompatible(Video video, BooleanSupplier cancelled, AccessPlan plan)
+            throws StreamResolutionException {
+        return resolveCompatible(video, cancelled);
+    }
+
     /** Pré-carrega a resolução em segundo plano; implementações podem ignorar. */
     default void prefetch(Video video) {
     }

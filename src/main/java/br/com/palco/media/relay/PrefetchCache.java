@@ -41,16 +41,18 @@ public final class PrefetchCache implements AutoCloseable {
         final Path part;
         final Path done;
         final long total;
+        final Map<String, String> headers;
         final long startedAt = System.currentTimeMillis();
         volatile boolean cancelled;
         volatile InputStream in;
         volatile Thread thread;
 
-        Entry(String key, Path part, Path done, long total) {
+        Entry(String key, Path part, Path done, long total, Map<String, String> headers) {
             this.key = key;
             this.part = part;
             this.done = done;
             this.total = total;
+            this.headers = headers == null ? Map.of() : headers;
         }
     }
 
@@ -85,14 +87,14 @@ public final class PrefetchCache implements AutoCloseable {
             return;
         }
         cleanupExpired();
-        startTrack(key + "|v", stream.mediaUrl(), n, stream.totalBytes());
+        startTrack(key + "|v", stream.mediaUrl(), n, stream.totalBytes(), MediaRelay.headersFor(stream, false));
         if (stream.hasAudio()) {
-            startTrack(key + "|a", stream.audioUrl(), n, stream.totalBytes());
+            startTrack(key + "|a", stream.audioUrl(), n, stream.totalBytes(), MediaRelay.headersFor(stream, true));
         }
     }
 
-    private void startTrack(String trackKey, String url, long bytes, long total) {
-        Entry e = new Entry(trackKey, fileFor(trackKey, ".part"), fileFor(trackKey, ".bin"), total);
+    private void startTrack(String trackKey, String url, long bytes, long total, Map<String, String> headers) {
+        Entry e = new Entry(trackKey, fileFor(trackKey, ".part"), fileFor(trackKey, ".bin"), total, headers);
         if (entries.putIfAbsent(trackKey, e) != null) {
             return; // já existe pré-carga (em andamento ou pronta) para esta faixa
         }
@@ -191,8 +193,25 @@ public final class PrefetchCache implements AutoCloseable {
             conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
             conn.setConnectTimeout(8_000);
             conn.setReadTimeout(10_000);
-            conn.setRequestProperty("User-Agent", MediaRelay.BROWSER_USER_AGENT);
-            conn.setRequestProperty("Referer", MediaRelay.YOUTUBE_REFERRER);
+            // Os mesmos cabeçalhos do link (User-Agent do cliente do yt-dlp etc.), como no relay.
+            for (Map.Entry<String, String> h : e.headers.entrySet()) {
+                if (h.getKey() == null || h.getValue() == null) {
+                    continue;
+                }
+                String name = h.getKey().trim();
+                if (name.isEmpty() || "host".equalsIgnoreCase(name) || "connection".equalsIgnoreCase(name)
+                        || "content-length".equalsIgnoreCase(name) || "range".equalsIgnoreCase(name)
+                        || "accept-encoding".equalsIgnoreCase(name)) {
+                    continue;
+                }
+                conn.setRequestProperty(name, h.getValue());
+            }
+            if (conn.getRequestProperty("User-Agent") == null) {
+                conn.setRequestProperty("User-Agent", MediaRelay.BROWSER_USER_AGENT);
+            }
+            if (conn.getRequestProperty("Referer") == null) {
+                conn.setRequestProperty("Referer", MediaRelay.YOUTUBE_REFERRER);
+            }
             conn.setRequestProperty("Range", "bytes=0-" + (bytes - 1));
             conn.setRequestProperty("Accept-Encoding", "identity");
             int code = conn.getResponseCode();

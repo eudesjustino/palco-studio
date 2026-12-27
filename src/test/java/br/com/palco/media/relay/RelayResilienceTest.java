@@ -130,6 +130,34 @@ class RelayResilienceTest {
         session.close();
     }
 
+    // ------------------------------------------------- cabeçalhos do cliente (rodada 15)
+
+    @Test
+    void relayRepeteOsCabecalhosDoClienteQueGerouOLink() throws Exception {
+        byte[] data = bytes(120_000, 77);
+        Upstream u = upstream(data);
+        ResolvedStream stream = remoteWith(u.url(), null, null, null, data.length, null)
+                .withHeaders(java.util.Map.of("User-Agent", "TV-Samsung/1.0 (cliente do yt-dlp)",
+                        "X-Youtube-Client-Name", "85"), java.util.Map.of());
+        RelaySession session = relay.open(stream);
+        assertTrue(session.awaitReady(3_000));
+        assertEquals("TV-Samsung/1.0 (cliente do yt-dlp)", u.userAgents.get(0),
+                "o relay deve usar o User-Agent do cliente que o yt-dlp usou, não um Chrome fixo");
+        assertEquals("85", u.clientNames.get(0), "os demais cabeçalhos do http_headers também vão junto");
+        session.close();
+    }
+
+    @Test
+    void semCabecalhosORelayMantemONavegadorPadrao() throws Exception {
+        byte[] data = bytes(120_000, 78);
+        Upstream u = upstream(data);
+        ResolvedStream stream = remoteWith(u.url(), null, null, null, data.length, null);
+        RelaySession session = relay.open(stream);
+        assertTrue(session.awaitReady(3_000));
+        assertEquals(MediaRelay.BROWSER_USER_AGENT, u.userAgents.get(0));
+        session.close();
+    }
+
     @Test
     void inicioEmParaleloRepeteAMesmaUrlQuandoNaoHaAlternativa() throws Exception {
         byte[] data = bytes(200_000, 3);
@@ -486,6 +514,9 @@ class RelayResilienceTest {
         final AtomicInteger requests = new AtomicInteger();
         final AtomicLong served = new AtomicLong();
         final List<String> ranges = Collections.synchronizedList(new ArrayList<>());
+        /** Cabeçalhos recebidos em cada pedido (User-Agent e X-Youtube-Client-Name do link). */
+        final List<String> userAgents = Collections.synchronizedList(new ArrayList<>());
+        final List<String> clientNames = Collections.synchronizedList(new ArrayList<>());
 
         Upstream(byte[] data) throws IOException {
             this.data = data;
@@ -506,6 +537,10 @@ class RelayResilienceTest {
                 if (range != null) {
                     ranges.add(range);
                 }
+                String ua = ex.getRequestHeaders().getFirst("User-Agent");
+                userAgents.add(ua == null ? "" : ua);
+                String clientName = ex.getRequestHeaders().getFirst("X-Youtube-Client-Name");
+                clientNames.add(clientName == null ? "" : clientName);
                 if (headerDelayMs > 0) {
                     try {
                         Thread.sleep(headerDelayMs);
