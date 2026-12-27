@@ -24,12 +24,17 @@ faz hoje:
   personalizado, reordenar, remover/limpar (apaga o arquivo baixado), editar
   titulo, previa, tocar no show, copiar link, BAIXAR com barra e porcentagem
   (download so pela Fila); fila salva em queue.json.
-- Ao vivo: espelho do talao (sem som duplicado) que entra no ponto do show e o
-  acompanha (pausa junto, realinha se passar de 0,7 s), com pausar/continuar,
-  anterior, proximo, barra, volume, "Encerrar show" e "A seguir na fila".
-- Administracao: monitores, comportamento do show, qualidade, volume, resultados
-  por pagina, plugin do navegador, yt-dlp (versao/atualizar), cookies do
-  navegador, pasta de downloads (com subpasta do dia).
+- Ao vivo: mostra o MESMO QUADRO da tela do show (quadro a quadro): o video e
+  decodificado uma unica vez e a mesma imagem vai para o talao e para a aba Ao
+  vivo, sem um segundo player (menos CPU e sem atraso); se esse modo nao
+  funcionar em algum video, o app passa sozinho para o modo tradicional (um
+  segundo player em espelho, no mesmo ponto, que pausa junto e se realinha).
+  Controles: pausar/continuar, anterior, proximo, barra, volume, "Encerrar
+  show" e "A seguir na fila".
+- Administracao: monitores, comportamento do show (inclui "Ao vivo quadro a
+  quadro", ligado por padrao), qualidade, volume, resultados por pagina, plugin
+  do navegador, yt-dlp (versao/atualizar), cookies do navegador, pasta de
+  downloads (com subpasta do dia).
 - Creditos: link no rodape (IASD - Igreja Adventista do Setimo Dia, Autor: Eudes
   Justino, e-mail eudesjustino@gmail.com, versao do app).
 - Reproducao: VLC (vlcj) embutido; tocar na previa ou no show e sempre online

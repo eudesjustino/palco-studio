@@ -43,6 +43,7 @@ public final class AdminView extends VBox {
     private final ToggleSwitch showAlwaysOnTop = new ToggleSwitch();
     private final ToggleSwitch showCloseAtEnd = new ToggleSwitch();
     private final ToggleSwitch showHideCursor = new ToggleSwitch();
+    private final ToggleSwitch showMirrorFrameExact = new ToggleSwitch();
     private final ToggleSwitch autoAdvance = new ToggleSwitch();
     private final ComboBox<String> quality = new ComboBox<>();
     private final Slider showVolume = new Slider(0, 100, 80);
@@ -268,6 +269,12 @@ public final class AdminView extends VBox {
                 settingRow("Avançar automaticamente", "Ao terminar um vídeo, toca o próximo item da fila.", autoAdvance),
                 settingRow("Fechar ao terminar a fila", "Quando o último vídeo termina (ou a fila acaba), a tela do show é fechada.", showCloseAtEnd),
                 settingRow("Ocultar o cursor", "O mouse fica invisível sobre a tela do show.", showHideCursor),
+                settingRow("Ao vivo quadro a quadro (recomendado)",
+                        "A aba “Ao vivo” mostra exatamente o mesmo quadro da tela do show: o vídeo é "
+                                + "decodificado uma única vez e a mesma imagem vai para as duas telas (menos CPU e "
+                                + "sem atraso). Desligado, a aba usa um segundo player (espelho). Se o modo quadro a "
+                                + "quadro não funcionar em algum vídeo, o app repete automaticamente com o segundo player.",
+                        showMirrorFrameExact),
                 settingRow("Qualidade máxima", "Limite de resolução usado ao tocar online e ao baixar.", quality),
                 settingRow("Volume padrão do show", "Volume inicial da tela do show (0 a 100).",
                         new HBox(10, showVolume, showVolumeValue))
@@ -487,6 +494,7 @@ public final class AdminView extends VBox {
             showAlwaysOnTop.setSelected(s.showAlwaysOnTop);
             showCloseAtEnd.setSelected(s.showCloseAtQueueEnd);
             showHideCursor.setSelected(s.showHideCursor);
+            showMirrorFrameExact.setSelected(s.showMirrorFrameExact);
             autoAdvance.setSelected(s.autoAdvance);
             quality.getSelectionModel().select(qualityIndex(s.maxHeight));
             showVolume.setValue(s.showVolume);
@@ -512,6 +520,7 @@ public final class AdminView extends VBox {
         s.showAlwaysOnTop = showAlwaysOnTop.isSelected();
         s.showCloseAtQueueEnd = showCloseAtEnd.isSelected();
         s.showHideCursor = showHideCursor.isSelected();
+        s.showMirrorFrameExact = showMirrorFrameExact.isSelected();
         s.autoAdvance = autoAdvance.isSelected();
         s.showVolume = (int) Math.round(showVolume.getValue());
         s.previewVolume = current.previewVolume;

@@ -16,6 +16,12 @@ public class AppSettings {
     public boolean showHideCursor = true;
     public int showVolume = 80;
     public boolean autoAdvance = false;
+    /**
+     * Aba "Ao vivo" quadro a quadro (padrão): o show decodifica o vídeo uma vez
+     * e a mesma imagem vai para a tela do show e para a aba "Ao vivo". Quando
+     * desligado, a aba usa um segundo player (espelho) como reserva.
+     */
+    public boolean showMirrorFrameExact = true;
 
     // Prévia do operador
     public int previewVolume = 60;
@@ -71,6 +77,7 @@ public class AppSettings {
         c.showHideCursor = showHideCursor;
         c.showVolume = showVolume;
         c.autoAdvance = autoAdvance;
+        c.showMirrorFrameExact = showMirrorFrameExact;
         c.previewVolume = previewVolume;
         c.maxHeight = maxHeight;
         c.searchLimit = searchLimit;

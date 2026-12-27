@@ -1,12 +1,12 @@
 # Palco Studio 1.0.0
 
-Aplicativo desktop em **Java 21 + JavaFX** para operar vídeos do YouTube em duas telas: a **tela do operador** (busca, fila, prévia, download e comando) e a **tela do show** (vídeo em tela cheia, sem nenhum controle). Pensado para a sonoplastia de igreja: buscar é como pesquisar no próprio YouTube (miniaturas, rolagem infinita), a prévia abre num modal flutuante sobre a tela do operador e a aba **Ao vivo** mostra e controla exatamente o que está no telão.
+Aplicativo desktop em **Java 21 + JavaFX** para operar vídeos do YouTube em duas telas: a **tela do operador** (busca, fila, prévia, download e comando) e a **tela do show** (vídeo em tela cheia, sem nenhum controle). Pensado para a sonoplastia de igreja: buscar é como pesquisar no próprio YouTube (miniaturas, rolagem infinita), a prévia abre num modal flutuante sobre a tela do operador e a aba **Ao vivo** mostra e controla exatamente o que está no telão — o mesmo quadro, quadro a quadro, porque o vídeo é decodificado uma única vez.
 
 **Versão 1.0.0 — primeira e atual versão.** É a versão publicada no GitHub, com todas as funcionalidades abaixo.
 
 O pacote para **Windows 64 bits** já vem com Java 21 (Temurin JRE), JavaFX, VLC 3.0.21 portátil, yt-dlp e ffmpeg — não é preciso instalar nada.
 
-![Tela Ao vivo com o espelho do show](docs/screenshots/03-ao-vivo.png)
+![Tela Ao vivo com o mesmo quadro do show](docs/screenshots/03-ao-vivo.png)
 
 ## Baixar
 
@@ -30,15 +30,16 @@ No Windows: extraia o ZIP, abra a pasta e dê dois cliques em **`Palco Studio.ex
 - **Buscar**: campo com sugestões (louvor, hino, adoração, instrumental, playback, corinho), resultados em linhas estilo YouTube (miniatura, título, canal, visualizações, duração) e **rolagem infinita** — a próxima página já vem pré-carregada. Canais e playlists são filtrados: só entram vídeos. Em cada linha: **Prévia** (modal no operador), **Tocar no show**, **+ Fila** e **copiar link**. O download é feito na tela **Fila**.
 - **Prévia em modal flutuante**: o vídeo toca sobre a tela do operador, com play/pause, parar, volume, **barra de progresso arrastável** (o trilho claro mostra o que já foi carregado e o arrasto vai só até onde o vídeo foi baixado) e **Tocar no Show**, que manda o vídeo ao telão **continuando do mesmo ponto da prévia** (o show fica sincronizado com a prévia, em vez de voltar ao início). Fechar o modal (X, Esc ou clique fora) para a prévia; a tela do show não é afetada.
 - **Fila**: adicionar por **link** (miniatura e dados vêm sozinhos) ou por **arquivo do computador** (mp4, mkv, mov, webm…), sempre com opção de **título personalizado**; reordenar, remover (apaga o arquivo baixado, se houver), limpar, editar o título, prévia, tocar no show, copiar link, **baixar com progresso em %** (único lugar do app com o download) e tocar a sequência. Cada item mostra número, miniatura e etiquetas (TOCANDO AGORA, BAIXADO, ARQUIVO DO COMPUTADOR).
-- **Ao vivo**: espelho do telão (o mesmo vídeo, **no mesmo ponto do show**, com título, posição na fila e status) que pausa junto com o show e se realinha sozinho quando a diferença passa de 0,7 s, com todos os controles: pausar/continuar, anterior, próximo, barra arrastável, volume e **Encerrar show**; abaixo, “A seguir na fila”. Sem nada no ar, mostra apenas que nada está sendo reproduzido.
-- **Administração**: monitores do operador e do show, abrir operador maximizado, show sempre no topo, avançar automaticamente (desligado por padrão), fechar ao terminar a fila, ocultar cursor, qualidade máxima (720p–2160p), volume do show, resultados por página, plugin do navegador (ligar/desligar, porta, status, instruções, abrir pasta), yt-dlp (versão e **atualizar pelo próprio app**), cookies e verificação do YouTube (navegador padrão automático ou arquivo), pasta de downloads (com subpasta do dia), status das dependências e salvar/restaurar.
+- **Ao vivo**: mostra **o mesmo quadro da tela do show** (com título, posição na fila e status) e todos os controles: pausar/continuar, anterior, próximo, barra arrastável, volume e **Encerrar show**; abaixo, “A seguir na fila”. No modo padrão (**quadro a quadro**) o vídeo é decodificado uma única vez e o mesmo quadro é desenhado nas duas telas, então a aba acompanha o show sem atraso e sem um segundo player; se esse modo não funcionar com algum vídeo, o app passa sozinho para o modo tradicional (um segundo player em espelho, no mesmo ponto do show, que pausa junto e se realinha quando a diferença passa de 0,7 s). Sem nada no ar, mostra apenas que nada está sendo reproduzido.
+- **Administração**: monitores do operador e do show, abrir operador maximizado, show sempre no topo, avançar automaticamente (desligado por padrão), fechar ao terminar a fila, ocultar cursor, **Ao vivo quadro a quadro (recomendado)** (desligar usa o espelho com segundo player), qualidade máxima (720p–2160p), volume do show, resultados por página, plugin do navegador (ligar/desligar, porta, status, instruções, abrir pasta), yt-dlp (versão e **atualizar pelo próprio app**), cookies e verificação do YouTube (navegador padrão automático ou arquivo), pasta de downloads (com subpasta do dia), status das dependências e salvar/restaurar.
 - **Créditos**: link no rodapé da barra lateral abre o modal com **IASD - Igreja Adventista do Sétimo Dia**, autor **Eudes Justino**, e-mail **eudesjustino@gmail.com** e a versão do app.
 
 **Tela do show**: janela separada, sempre em tela cheia de verdade — cobre o monitor inteiro, **inclusive a barra de tarefas** (janela sem borda que reassume a tela cheia e o topo logo depois de abrir e ao receber o foco), sem botões, barras ou cursor. Só abre quando um vídeo é tocado e só é controlada pela tela do operador.
 
 **Reprodução (motor de vídeo)**:
 
-- Online por padrão; se o vídeo já foi baixado, o arquivo local tem prioridade automática; arquivos do computador tocam direto do disco. O player é o VLC (via vlcj) embutido nas duas telas.
+- Online por padrão; se o vídeo já foi baixado, o arquivo local tem prioridade automática; arquivos do computador tocam direto do disco. O player é o VLC (via vlcj): **um único player** decodifica o vídeo do show e entrega cada quadro ao Palco pelos callbacks do libvlc (vmem); o app copia o quadro para uma imagem em memória e a mesma imagem é desenhada na tela do show e na aba **Ao vivo**. É o modo **quadro a quadro** (padrão, ligado em Administração): um decoder só, menos CPU e as duas telas sempre no mesmo instante. Na prévia (modal do operador) o VLC desenha direto na janela, como antes.
+- **Reserva automática (modo tradicional)**: se o VLC não entregar quadros em 2,5 s depois de começar a tocar (ou a opção “Ao vivo quadro a quadro” estiver desligada), o app refaz a reprodução do show no modo tradicional — o player desenha direto na tela do show e um segundo player em espelho alimenta a aba Ao vivo, no mesmo ponto, pausando junto e se realinhando quando a diferença passa de 0,7 s. O operador não precisa fazer nada; o log registra “modo quadro a quadro (decodificação única)” ou “modo tradicional (player + espelho)”.
 - **Reprodução online pelo relay local (buffer do próprio app)**: tocar no show ou na prévia é sempre em tempo real, mas quem fala com o YouTube é o Palco, não o VLC. Cada stream remoto (vídeo e, no DASH, o áudio) é baixado pelo app com User-Agent de navegador, `Range` e reconexão automática para um buffer local (`tmp/relay`), e o VLC lê de `http://127.0.0.1:<porta>/r/<sessão>/v` (e `/a`) como se fosse um arquivo. O vídeo começa assim que os primeiros bytes chegam ao buffer — o resto continua baixando enquanto toca, até 32 MB à frente; se a conexão cair no meio, o relay reconecta de onde parou sem o VLC perceber; arrastar a barra reinicia o download direto no ponto pedido (sem baixar o trecho intermediário). A escada de tentativas continua: (1) perfil padrão (DASH: vídeo + áudio em faixas separadas) e (2) MP4 H.264 único; esgotadas, aparece o aviso “Não foi possível tocar “Título” online. Verifique a conexão ou baixe o vídeo pela Fila para tocar do arquivo baixado.”. **O app nunca baixa o vídeo sozinho**: o download para a pasta de downloads só acontece pelo botão BAIXAR da Fila — o buffer do relay é temporário, apagado ao trocar de vídeo e ao fechar o app; e, quando o vídeo está baixado, tocar (na prévia ou no show) usa o arquivo baixado automaticamente.
 - **Vigia de início de 6 s**: se o player aceita o stream mas nada é lido (nem o relay baixa bytes novos) por 6 s, conta como falha e a escada continua; um stream lento que está carregando não é interrompido.
 - **Sem travamentos**: os comandos do VLC (pausar, retomar, arrastar a barra, volume) rodam numa fila própria de cada player, fora da thread da interface, e o player novo só é criado depois que o anterior termina de ser liberado.
@@ -67,7 +68,7 @@ O plugin conversa com o app por `http://127.0.0.1:47810/api/v1/...` (loopback; p
 |---|---|
 | ![Busca com scroll infinito](docs/screenshots/01-busca-scroll-infinito.png) Busca estilo YouTube com scroll infinito | ![Prévia em modal](docs/screenshots/02-previa-modal.png) Prévia em modal flutuante, com barra arrastável |
 | ![Fila](docs/screenshots/04-fila.png) Fila com título personalizado e arquivo do computador | ![Tela do show](docs/screenshots/05-tela-do-show.png) Tela do show fullscreen, sem controles |
-| ![Ao vivo](docs/screenshots/03-ao-vivo.png) Ao vivo: espelho do show e controles | ![Administração](docs/screenshots/06-administracao.png) Administração |
+| ![Ao vivo](docs/screenshots/03-ao-vivo.png) Ao vivo: o mesmo quadro do show e os controles | ![Administração](docs/screenshots/06-administracao.png) Administração |
 | ![Adicionar vídeo](docs/screenshots/07-adicionar-video.png) Adicionar por link ou arquivo do computador | |
 | ![Plugin no YouTube](docs/screenshots/09-plugin-youtube.png) Plugin: botão "Na fila do Palco" no YouTube | ![Plugin: painel da fila](docs/screenshots/08-plugin-popup.png) Plugin: painel com o vídeo aberto e a fila (só YouTube) |
 | ![Créditos](docs/screenshots/10-creditos.png) Modal de créditos no rodapé da barra lateral | |
@@ -82,7 +83,7 @@ br.com.palco
 ├── domain                     Video, SearchOutcome, DownloadRecord, ScreenOption
 ├── search                     SearchService, SearchPage, InnerTubeSearchProvider (API do
 │                              YouTube), YtDlpSearchProvider (reserva) — porta SearchProvider
-├── media                      PlaybackService, PlayerSession, BufferTracker, VlcEngine,
+├── media                      PlaybackService, PlayerSession, BufferTracker, VlcEngine, LiveFrames,
 │                              ShowWindow, YtDlpStreamResolver, ResolvedStream, StreamResolver
 ├── download                   DownloadService, DownloadStore, DownloadHandle
 ├── playlist                   PlaylistService (fila observável), QueueStore (queue.json)
@@ -94,7 +95,7 @@ br.com.palco
                                Icons, Ui, app.css
 ```
 
-O **plugin do navegador** é um subprojeto à parte (`plugin/`: manifest, service worker, content script, popup e ícones) que usa a `LocalApiServer` como porta de entrada; o app não depende dele para funcionar. O projeto segue SOLID com portas e adaptadores: `SearchProvider` (API direta do YouTube com reserva yt-dlp), `StreamResolver` (yt-dlp), `DownloadService` e `ThumbnailService`; os serviços são injetados via construtor a partir do `AppContext` (inversão de dependência), o que permite testar busca, fila, links e configurações com stubs. A UI usa JavaFX Properties/Observables como mecanismo de notificação (Observer), `PlaybackService` centraliza o estado de reprodução dos três players (prévia, show e espelho — padrão State) e `MainWindow` atua como fachada de navegação e de modais. Detalhes em [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md).
+O **plugin do navegador** é um subprojeto à parte (`plugin/`: manifest, service worker, content script, popup e ícones) que usa a `LocalApiServer` como porta de entrada; o app não depende dele para funcionar. O projeto segue SOLID com portas e adaptadores: `SearchProvider` (API direta do YouTube com reserva yt-dlp), `StreamResolver` (yt-dlp), `DownloadService` e `ThumbnailService`; os serviços são injetados via construtor a partir do `AppContext` (inversão de dependência), o que permite testar busca, fila, links e configurações com stubs. A UI usa JavaFX Properties/Observables como mecanismo de notificação (Observer): o `LiveFrames` publica a imagem do quadro atual e as duas telas a observam (Observer), `PlaybackService` centraliza o estado de reprodução (prévia, show e, no modo tradicional, o espelho — padrão State, com a estratégia de exibição quadro a quadro ou espelho) e `MainWindow` atua como fachada de navegação e de modais. Detalhes em [`docs/ARQUITETURA.md`](docs/ARQUITETURA.md).
 
 ## yt-dlp x NewPipeExtractor
 
@@ -105,7 +106,7 @@ O pacote inclui ainda o **ffmpeg** (`bin\ffmpeg.exe` no Windows), usado pelo yt-
 Requisitos: JDK 21, Maven 3.8+, VLC 3 (para tocar vídeos) e yt-dlp no PATH (ou `PALCO_YTDLP`).
 
 ```bash
-mvn test                 # 68 testes unitários (busca, buffer, download, miniaturas, fila, fila persistente, API local, links, paths, settings, stream, processos)
+mvn test                 # 85 testes unitários (busca, buffer, quadro (LiveFrames), download, miniaturas, fila, fila persistente, API local, links, paths, settings, stream, processos)
 mvn -DskipTests package  # gera o jar em target/ (palco-studio-*.jar) e target/lib
 (cd plugin && bash build.sh)  # gera dist/plugin/PalcoStudio-Plugin-*.zip e copia plugin/ para os pacotes
 mvn -q -DskipTests compile
@@ -143,6 +144,7 @@ Dados do usuário no Windows: `%USERPROFILE%\.palco-studio\` (`settings.json`, `
 
 - A reprodução **online** depende do yt-dlp e do YouTube: em redes de datacenter/VPN o YouTube costuma pedir verificação anti-bot; nesse caso use cookies (Administração) ou atualize `bin\yt-dlp.exe`. Vídeos baixados e arquivos do computador tocam offline sem essa dependência.
 - O sandbox de desenvolvimento é Linux ARM64 e não executa binários Windows; o pacote Windows foi validado por estrutura, classpath, versões dos jars (JavaFX `win`, nativos `win-x64`) e pelo mesmo conjunto de classes/bibliotecas executado no pacote Linux. O teste final em uma máquina Windows real é recomendado.
+- A aba **Ao vivo quadro a quadro** (decodificação única) foi validada no pacote Linux, com vídeo online e arquivo local; se o modo quadro a quadro não funcionar em algum vídeo ou máquina, o app passa sozinho ao modo tradicional (espelho com segundo player), e a opção pode ser desligada em Administração.
 - O plugin foi testado no sandbox com Chromium 156 real (botão na página do YouTube, popup, remoção, app fechado e troca de porta); vale confirmar uma vez no Chrome/Edge de um Windows real.
 - Não há assinatura de código no executável (o SmartScreen/Smart App Control pode exibir aviso na primeira execução; "Mais informações → Executar assim mesmo" ou desbloquear os arquivos).
 

@@ -1,12 +1,21 @@
 package br.com.palco.media;
 
+import br.com.palco.core.Diag;
 import javafx.scene.image.ImageView;
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory;
 import uk.co.caprica.vlcj.factory.discovery.NativeDiscovery;
 import uk.co.caprica.vlcj.javafx.videosurface.ImageViewVideoSurface;
+import uk.co.caprica.vlcj.player.base.MediaPlayer;
 import uk.co.caprica.vlcj.player.embedded.EmbeddedMediaPlayer;
+import uk.co.caprica.vlcj.player.embedded.videosurface.VideoSurface;
+import uk.co.caprica.vlcj.player.embedded.videosurface.callback.BufferFormat;
+import uk.co.caprica.vlcj.player.embedded.videosurface.callback.BufferFormatCallbackAdapter;
+import uk.co.caprica.vlcj.player.embedded.videosurface.callback.RenderCallback;
+import uk.co.caprica.vlcj.player.embedded.videosurface.callback.format.RV32BufferFormat;
 
 import java.io.File;
+import java.awt.Dimension;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -14,7 +23,8 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Inicializa o VLC nativo e cria players com superfície JavaFX (ImageView).
+ * Inicializa o VLC nativo e cria players com superfície JavaFX (ImageView) ou
+ * com entrega de quadros por callback (decodificação única, ver {@link LiveFrames}).
  * Se o VLC não estiver instalado, o app continua abrindo e informa o problema.
  */
 public final class VlcEngine implements AutoCloseable {
@@ -100,11 +110,81 @@ public final class VlcEngine implements AutoCloseable {
     }
 
     public EmbeddedMediaPlayer newEmbeddedPlayer(ImageView imageView) {
+        return newPlayer(new ImageViewVideoSurface(imageView));
+    }
+
+    /**
+     * Player que entrega cada quadro decodificado ao sink (sem passar pelo
+     * ImageView do VLCJ). É a base do modo "quadro a quadro": um único
+     * decoder alimenta a tela do show e a aba "Ao vivo".
+     */
+    public EmbeddedMediaPlayer newFramePlayer(LiveFrames sink) {
+        BufferFormatCallbackAdapter formats = new BufferFormatCallbackAdapter() {
+            @Override
+            public BufferFormat getBufferFormat(int sourceWidth, int sourceHeight) {
+                // RV32 = pixels de 32 bits no formato nativo (BGRA em x86/ARM little-endian).
+                return new RV32BufferFormat(sourceWidth, sourceHeight);
+            }
+        };
+        RenderCallback render = new RenderCallback() {
+            // O VLC entrega o buffer alinhado (ex.: 1080 -> 1088/1152 linhas) e
+            // informa esse tamanho como "display"; a imagem de verdade tem o
+            // tamanho do vídeo (videoDimension), que é o que deve ser exibido.
+            private int bufferWidth = -1;
+            private int bufferHeight = -1;
+            private int visibleWidth;
+            private int visibleHeight;
+
+            @Override
+            public void lock(MediaPlayer mediaPlayer) {
+            }
+
+            @Override
+            public void display(MediaPlayer mediaPlayer, ByteBuffer[] buffers, BufferFormat format,
+                                int displayWidth, int displayHeight) {
+                if (buffers == null || buffers.length == 0 || format == null) {
+                    return;
+                }
+                int bw = format.getWidth();
+                int bh = format.getHeight();
+                if (bw != bufferWidth || bh != bufferHeight) {
+                    bufferWidth = bw;
+                    bufferHeight = bh;
+                    visibleWidth = 0;
+                    visibleHeight = 0;
+                }
+                if (visibleWidth <= 0 || visibleHeight <= 0) {
+                    Dimension real = null;
+                    try {
+                        real = mediaPlayer.video().videoDimension();
+                    } catch (RuntimeException ignored) {
+                    }
+                    if (real != null && real.width > 0 && real.height > 0) {
+                        visibleWidth = Math.min(real.width, bw);
+                        visibleHeight = Math.min(real.height, bh);
+                        Diag.log("play", "Quadro do VLC: buffer " + bw + "x" + bh + ", imagem "
+                                + visibleWidth + "x" + visibleHeight);
+                    }
+                }
+                int w = visibleWidth > 0 ? visibleWidth : bw;
+                int h = visibleHeight > 0 ? visibleHeight : bh;
+                sink.write(buffers[0], format, w, h);
+            }
+
+            @Override
+            public void unlock(MediaPlayer mediaPlayer) {
+            }
+        };
+        VideoSurface surface = factory.videoSurfaces().newVideoSurface(formats, render, true);
+        return newPlayer(surface);
+    }
+
+    private EmbeddedMediaPlayer newPlayer(VideoSurface surface) {
         if (!available) {
             throw new IllegalStateException(error);
         }
         EmbeddedMediaPlayer player = factory.mediaPlayers().newEmbeddedMediaPlayer();
-        player.videoSurface().set(new ImageViewVideoSurface(imageView));
+        player.videoSurface().set(surface);
         return player;
     }
 

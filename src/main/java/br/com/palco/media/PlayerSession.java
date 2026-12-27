@@ -96,12 +96,24 @@ public final class PlayerSession {
     }
 
     public PlayerSession(VlcEngine engine, ImageView imageView, String name, boolean silent, Listener listener) {
+        this(name, silent, listener, engine.newEmbeddedPlayer(imageView));
+    }
+
+    /**
+     * Player em modo "quadro a quadro": os quadros decodificados vão para o
+     * sink compartilhado ({@link LiveFrames}) em vez de uma ImageView própria.
+     */
+    public PlayerSession(VlcEngine engine, LiveFrames frames, String name, Listener listener) {
+        this(name, false, listener, engine.newFramePlayer(frames));
+    }
+
+    private PlayerSession(String name, boolean silent, Listener listener, EmbeddedMediaPlayer player) {
         this.listener = listener;
         this.name = name;
         this.silent = silent;
         this.control = Executors.newSingleThreadExecutor(
                 r -> Thread.ofVirtual().name("palco-vlc-ctl-" + name).unstarted(r));
-        this.player = engine.newEmbeddedPlayer(imageView);
+        this.player = player;
         this.player.events().addMediaPlayerEventListener(new MediaPlayerEventAdapter() {
             @Override
             public void playing(MediaPlayer mediaPlayer) {

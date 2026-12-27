@@ -31,16 +31,21 @@ TELA DO OPERADOR
   reordenar, remover, limpar, editar o titulo, previa, tocar no show,
   copiar link e BAIXAR (barra e porcentagem; o download e feito so aqui).
   A fila e salva em queue.json e volta ao reabrir o aplicativo.
-- Ao vivo: espelho do que esta no talao (mesmo video, sem som duplicado)
-  que entra ja no ponto em que o show esta e acompanha o show (pausa
-  junto e se realinha sozinho se a diferenca passar de 0,7 s), com todos
-  os controles: pausar/continuar, anterior, proximo, barra, volume e
-  "Encerrar show"; abaixo, "A seguir na fila".
+- Ao vivo: mostra o MESMO QUADRO da tela do show (quadro a quadro). O
+  video e decodificado uma unica vez e a mesma imagem vai para o talao e
+  para a aba Ao vivo, sem um segundo player (menos CPU e sem atraso).
+  Se esse modo nao funcionar em algum video, o aplicativo passa sozinho
+  para o modo tradicional (um segundo player em espelho, no mesmo ponto,
+  que pausa junto e se realinha sozinho). Todos os controles:
+  pausar/continuar, anterior, proximo, barra, volume e "Encerrar show";
+  abaixo, "A seguir na fila".
 - Administracao: monitores das duas telas, abrir o operador maximizado,
   show sempre no topo, avancar automaticamente (desligado por padrao),
-  fechar ao terminar a fila, ocultar cursor, qualidade maxima, volume do
-  show, resultados por pagina, plugin do navegador, yt-dlp (versao e
-  atualizar), cookies e verificacao do YouTube, pasta de downloads.
+  fechar ao terminar a fila, ocultar cursor, Ao vivo quadro a quadro
+  (recomendado, ligado por padrao; desligado usa o espelho), qualidade
+  maxima, volume do show, resultados por pagina, plugin do navegador,
+  yt-dlp (versao e atualizar), cookies e verificacao do YouTube, pasta de
+  downloads.
 - Creditos: link no rodape da barra lateral abre a janela com IASD -
   Igreja Adventista do Setimo Dia, Autor: Eudes Justino, e-mail
   eudesjustino@gmail.com e a versao do aplicativo.
@@ -165,16 +170,18 @@ Primeiros passos
   BAIXAR (botao de download do item, com barra e porcentagem; e aqui,
   na Fila, que o download e feito), e "Tocar sequencia" (toca a fila na
   tela do show).
-- Ao vivo: mostra o que esta sendo reproduzido na tela do show (o mesmo
-  video, no mesmo ponto do show, com titulo e posicao na fila) e os
-  controles: pausar/continuar, anterior, proximo, barra de progresso
-  (arraste ate onde ja carregou), volume e "Encerrar show". Abaixo
-  aparece "A seguir na fila".
+- Ao vivo: mostra o mesmo quadro que esta na tela do show (no modo
+  padrao o video e decodificado uma unica vez e a mesma imagem aparece
+  nas duas telas; no modo tradicional, um segundo player em espelho), com
+  titulo e posicao na fila, e os controles: pausar/continuar, anterior,
+  proximo, barra de progresso (arraste ate onde ja carregou), volume e
+  "Encerrar show". Abaixo aparece "A seguir na fila".
 - Administracao: escolha em qual monitor cada tela abre, se a tela do
   show fica sempre no topo, avanco automatico, fechar ao terminar a fila,
-  qualidade maxima, volume, resultados por pagina da busca, plugin do
-  navegador, yt-dlp, cookies e pasta de downloads. Clique em "Salvar
-  configuracoes".
+  Ao vivo quadro a quadro (ligado por padrao; desligado usa o espelho com
+  um segundo player), qualidade maxima, volume, resultados por pagina da
+  busca, plugin do navegador, yt-dlp, cookies e pasta de downloads.
+  Clique em "Salvar configuracoes".
 - Creditos: link no rodape da barra lateral abre a janela com IASD -
   Igreja Adventista do Setimo Dia, Autor: Eudes Justino, e-mail
   eudesjustino@gmail.com e a versao do aplicativo.

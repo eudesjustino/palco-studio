@@ -87,6 +87,12 @@ public final class PlaybackService {
      * como o término do vídeo. Antes disso é tratado como queda do stream.
      */
     private static final long EARLY_END_MARGIN_MS = 15_000;
+    /**
+     * No modo quadro a quadro, quanto esperar por quadros depois que o player já
+     * diz estar tocando antes de concluir que o VLC não está entregando imagem
+     * (e então repetir com o player tradicional).
+     */
+    private static final long FRAME_GRACE_MS = 2_500;
 
     private final StreamResolver resolver;
     private final PlaylistService playlist;
@@ -155,6 +161,20 @@ public final class PlaybackService {
     private ResolvedStream showStream;
     /** O espelho só toca quando a tela "Ao vivo" do operador está aberta. */
     private boolean mirrorVisible;
+    /**
+     * Quadro único compartilhado (modo quadro a quadro): o show decodifica o
+     * vídeo uma vez e a mesma imagem vai para a tela do show e para a aba
+     * "Ao vivo". Sem segundo player e sem espelho.
+     */
+    private final LiveFrames liveFrames = new LiveFrames();
+    /** Modo quadro a quadro ligado para o show atual (configuração + sem fallback). */
+    private volatile boolean frameMode = true;
+    /** O modo quadro a quadro já falhou nesta execução: usa o player tradicional. */
+    private boolean frameFallback;
+    /** O player do show já recebeu um play() na tentativa atual. */
+    private boolean showPlayStarted;
+    /** Quadros entregues pelo VLC no início da tentativa atual do show. */
+    private long showFramesAtStart;
     private boolean attached;
     private volatile long previewTotalBytes;
     private volatile long showTotalBytes;
@@ -214,6 +234,20 @@ public final class PlaybackService {
         // novo sobre a mesma superfície JavaFX.
         this.previewImageView = previewImageView;
         this.showMirrorImageView = showMirrorImageView;
+        // Modo quadro a quadro: a mesma imagem (o mesmo quadro) vai para a tela
+        // do show e para a aba "Ao vivo". O listener roda na thread da interface.
+        liveFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
+            if (!frameMode) {
+                return;
+            }
+            if (showWindow != null && showWindow.imageView() != null) {
+                showWindow.imageView().setImage(newImage);
+            }
+            if (this.showMirrorImageView != null) {
+                this.showMirrorImageView.setImage(newImage);
+            }
+        });
+        frameMode = settings.get() == null || settings.get().showMirrorFrameExact;
         try {
             vlcEngine = new VlcEngine(appHome);
             if (!vlcEngine.available()) {
@@ -224,7 +258,8 @@ public final class PlaybackService {
             }
             previewSession = newPreviewSession();
             showSession = newShowSession();
-            mirrorSession = newMirrorSession();
+            // No modo quadro a quadro não existe espelho (não há segundo player).
+            mirrorSession = frameMode ? null : newMirrorSession();
             vlcAvailable = true;
             vlcError = "";
             return true;
@@ -364,8 +399,7 @@ public final class PlaybackService {
 
     private PlayerSession newShowSession() {
         PlayerSession[] self = new PlayerSession[1];
-        PlayerSession session = new PlayerSession(vlcEngine, showWindow.imageView(), "show",
-                guarded(() -> self[0] == showSession, new PlayerSession.Listener() {
+        PlayerSession.Listener listener = guarded(() -> self[0] == showSession, new PlayerSession.Listener() {
                 @Override
                 public void onPlaying() {
                     Platform.runLater(() -> {
@@ -434,7 +468,12 @@ public final class PlaybackService {
                         });
                     }
                 }
-            }));
+            });
+        // Modo quadro a quadro: o player entrega os quadros ao LiveFrames (decodificação
+        // única). Modo tradicional (reserva): o VLC desenha direto na ImageView do show.
+        PlayerSession session = frameMode
+                ? new PlayerSession(vlcEngine, liveFrames, "show", listener)
+                : new PlayerSession(vlcEngine, showWindow.imageView(), "show", listener);
         self[0] = session;
         session.setMute(showMuted.get());
         return session;
@@ -825,18 +864,35 @@ public final class PlaybackService {
     /** Mesmo vigia da prévia para a tela do show. */
     private void armShowWatchdog(long gen, int attempt, PlayerSession session) {
         stopShowWatch();
-        long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis(), -1};
+        // state: [0] último progresso, [1] bytes lidos, [2] início, [3] bytes baixados, [4] tocando sem quadros desde
+        long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis(), -1, 0};
         showWatch = new Timeline(new KeyFrame(Duration.millis(WATCH_POLL_MS), e -> {
             Video video = showVideo.get();
             if (gen != showGen.get() || showAttempt != attempt || video == null || !showActive.get() || showSession != session) {
                 stopShowWatch();
                 return;
             }
-            if (showTime.get() >= STARTED_MS || session.isPlaying()) {
+            boolean started = showTime.get() >= STARTED_MS || session.isPlaying();
+            boolean hasFrames = !frameMode || liveFrames.frameCount() > showFramesAtStart;
+            if (started && hasFrames) {
                 stopShowWatch();
                 return;
             }
             long now = System.currentTimeMillis();
+            if (started) {
+                // O player diz que está tocando, mas o VLC ainda não entregou
+                // nenhum quadro ao sink: espera um instante de tolerância e, se
+                // não vier nada, repete com o player tradicional.
+                if (state[4] == 0) {
+                    state[4] = now;
+                } else if (now - state[4] >= FRAME_GRACE_MS) {
+                    Diag.log("play", "Show " + video.id + ": o player está tocando mas não entregou quadros em "
+                            + (now - state[4]) + " ms (modo quadro a quadro, tentativa " + attempt + ")");
+                    stopShowWatch();
+                    fallbackFromFrameMode(video, "tocando sem quadros");
+                }
+                return;
+            }
             long read = session.readBytes();
             RelaySession relay = showRelay;
             long buffered = relay == null ? -1 : relay.downloadedBytes();
@@ -1042,6 +1098,13 @@ public final class PlaybackService {
             return; // já está preparando este mesmo vídeo neste mesmo ponto
         }
         playlist.setCurrentIndex(index);
+        // Modo quadro a quadro (padrão): um único decoder alimenta a tela do show
+        // e a aba "Ao vivo" com o mesmo quadro. Se o operador desligou a opção na
+        // Administração, ou se o modo já falhou nesta execução, usa o player
+        // tradicional com o espelho (segundo player).
+        frameMode = settings.get().showMirrorFrameExact && !frameFallback;
+        showPlayStarted = false;
+        clearShowImages();
         long gen = showGen.incrementAndGet();
         stopShowWatch();
         showRequestedAt = System.nanoTime();
@@ -1201,7 +1264,15 @@ public final class PlaybackService {
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": tentativa " + showAttempt
                     + " (" + profileLabel(stream, relay) + ")"
                     + (showStartMillis > 0
-                    ? ", a partir de " + showStartMillis + " ms" + (showSeekStart ? " (modo seek)" : "") : ""));
+                    ? ", a partir de " + showStartMillis + " ms" + (showSeekStart ? " (modo seek)" : "") : "")
+                    + (frameMode ? ", modo quadro a quadro (decodificação única)" : ", modo tradicional (player + espelho)"));
+            if (frameMode) {
+                // Conta os quadros a partir daqui: o vigia usa isso para detectar
+                // um player que "toca" mas não entrega imagem.
+                liveFrames.clear();
+                showFramesAtStart = liveFrames.frameCount();
+                showPlayStarted = true;
+            }
             PlayerSession session = showSession;
             boolean ok = session.play(source, volume, showStartMillis, showSeekStart);
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": VLC "
@@ -1210,7 +1281,9 @@ public final class PlaybackService {
                 handleShowFailure("Não foi possível iniciar a reprodução na tela do show.");
                 return;
             }
-            if (mirrorVisible) {
+            // No modo quadro a quadro a aba "Ao vivo" já mostra o mesmo quadro do
+            // show: não existe espelho para abrir.
+            if (mirrorVisible && !frameMode) {
                 startMirror(stream);
             }
             armShowWatchdog(gen, showAttempt, session);
@@ -1235,6 +1308,7 @@ public final class PlaybackService {
         showBuffer.reset();
         showStatus.set("Tela do show fechada");
         showStream = null;
+        clearShowImages();
         releaseShowSessions();
         if (showWindow != null) {
             showWindow.hide();
@@ -1274,6 +1348,10 @@ public final class PlaybackService {
         showFailureAttempt = showAttempt;
         stopShowWatch();
         Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + message);
+        if (frameStarved()) {
+            fallbackFromFrameMode(video, message);
+            return;
+        }
         if (allowSeekRetry && showStartMillis > 0 && !showSeekStart && !showStreamLocal && canRetryOnline(video)) {
             retryShowInSeekMode(video, message);
             return;
@@ -1302,6 +1380,57 @@ public final class PlaybackService {
             return;
         }
         failShow(message);
+    }
+
+    /** Apaga a imagem exibida no show e na aba "Ao vivo" (nos dois modos). */
+    private void clearShowImages() {
+        liveFrames.clear();
+        if (showWindow != null && showWindow.imageView() != null) {
+            showWindow.imageView().setImage(null);
+        }
+        if (showMirrorImageView != null) {
+            showMirrorImageView.setImage(null);
+        }
+    }
+
+    /**
+     * O player do show está tocando (ou já avançou o tempo) mas o VLC não
+     * entregou nenhum quadro ao sink desde o início desta tentativa: o modo
+     * quadro a quadro não funciona nesta máquina/vídeo.
+     */
+    private boolean frameStarved() {
+        if (!frameMode || !showPlayStarted || liveFrames.frameCount() != showFramesAtStart) {
+            return false;
+        }
+        PlayerSession session = showSession;
+        return showTime.get() >= STARTED_MS || (session != null && session.isPlaying());
+    }
+
+    /**
+     * O modo quadro a quadro não entregou quadros: repete a MESMA tentativa com o
+     * player tradicional (ImageView do VLCJ) e o espelho como reserva. O modo
+     * quadro a quadro fica desligado pelo resto desta execução; na próxima vez
+     * que o app abrir ele é tentado de novo.
+     */
+    private void fallbackFromFrameMode(Video video, String reason) {
+        Diag.log("play", "Show " + video.id + ": o modo quadro a quadro não entregou quadros (" + reason
+                + ") — repetindo a tentativa " + showAttempt + " com o player tradicional");
+        frameFallback = true;
+        frameMode = false;
+        clearShowImages();
+        showFailureAttempt = -1;
+        showFinishedHandled = false;
+        long gen = showGen.incrementAndGet();
+        showLoading.set(true);
+        showPlaying.set(false);
+        showTime.set(showStartMillis);
+        showLength.set(0);
+        showBuffered.set(0);
+        showTotalBytes = 0;
+        showBuffer.reset();
+        showStatus.set("Tentando outro modo de exibição...");
+        resetShowSessions();
+        resolveShow(video, gen, showAttempt);
     }
 
     /**
@@ -1400,6 +1529,7 @@ public final class PlaybackService {
             // O vídeo terminou: o relay do show já baixou tudo o que precisava.
             closeRelay(showRelay);
             showRelay = null;
+            clearShowImages();
             showStatus.set("Fim da sequência");
         }
     }
@@ -1499,6 +1629,7 @@ public final class PlaybackService {
         showBuffer.reset();
         showStatus.set("Tela do show fechada");
         showStream = null;
+        clearShowImages();
     }
 
     public void showSeek(long millis) {
@@ -1554,6 +1685,8 @@ public final class PlaybackService {
         }
         if (!showActive.get()) {
             showVolume.set(s.showVolume);
+            // Com o show parado, a próxima reprodução já segue a opção escolhida.
+            frameMode = s.showMirrorFrameExact && !frameFallback;
         }
     }
 
@@ -1562,12 +1695,19 @@ public final class PlaybackService {
      * espelho não toca: decodificar o mesmo vídeo duas vezes (show + espelho) e
      * baixar dois streams pesava à toa na CPU, na rede e na memória — e
      * ajudava o vídeo a "travar" em computadores mais simples.
+     *
+     * <p>No modo quadro a quadro (padrão) não existe espelho nenhum: a aba "Ao
+     * vivo" mostra a mesma imagem do show, então aqui só se anota que ela está
+     * visível.</p>
      */
     public void setMirrorVisible(boolean visible) {
         if (mirrorVisible == visible) {
             return;
         }
         mirrorVisible = visible;
+        if (frameMode) {
+            return;
+        }
         if (!visible) {
             dispose(mirrorSession);
             mirrorSession = null;
