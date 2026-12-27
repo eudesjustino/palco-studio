@@ -43,6 +43,14 @@ public class AppSettings {
     public int maxHeight = 1080;
     public int searchLimit = 20;
 
+    // Cache local (Fase C): o que já foi baixado fica em <dados do usuário>/cache
+    /** Teto de espaço do cache local, em MB (fixados não são removidos por espaço). */
+    public int cacheMaxMb = 2048;
+    /** Quantos segundos de vídeo a pré-carga guarda por item da Fila (ou o vídeo inteiro se fixado). */
+    public int cachePrefetchSeconds = 10;
+    /** Modo culto: fixa a Fila inteira e pré-carrega cada vídeo por inteiro. */
+    public boolean cultoMode = false;
+
     // Plugin do navegador (extensão do Chrome/Edge que adiciona vídeos do YouTube à fila)
     public boolean pluginEnabled = true;
     public int pluginPort = 47810;
@@ -78,6 +86,8 @@ public class AppSettings {
         fadeOutMs = clamp(fadeOutMs, 0, 10_000);
         showStopFadeMs = clamp(showStopFadeMs, 0, 5_000);
         searchLimit = clamp(searchLimit, 4, 50);
+        cacheMaxMb = clamp(cacheMaxMb, 256, 102_400);
+        cachePrefetchSeconds = clamp(cachePrefetchSeconds, 3, 120);
         if (maxHeight != 720 && maxHeight != 1080 && maxHeight != 1440 && maxHeight != 2160) {
             maxHeight = 1080;
         }
@@ -110,6 +120,9 @@ public class AppSettings {
         c.showStopFadeMs = showStopFadeMs;
         c.maxHeight = maxHeight;
         c.searchLimit = searchLimit;
+        c.cacheMaxMb = cacheMaxMb;
+        c.cachePrefetchSeconds = cachePrefetchSeconds;
+        c.cultoMode = cultoMode;
         c.pluginEnabled = pluginEnabled;
         c.pluginPort = pluginPort;
         c.ytDlpPath = ytDlpPath;

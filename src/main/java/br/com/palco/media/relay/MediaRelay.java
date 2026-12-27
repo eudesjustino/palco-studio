@@ -43,6 +43,7 @@ public final class MediaRelay implements AutoCloseable {
     private final ExecutorService executor;
     private final PrefetchCache prefetch;
     private final BufferStore buffers;
+    private final br.com.palco.cache.MediaCache cache;
     private final Map<String, RelaySession> sessions = new ConcurrentHashMap<>();
     private final AtomicLong seq = new AtomicLong();
     private final int port;
@@ -56,6 +57,19 @@ public final class MediaRelay implements AutoCloseable {
      *                   a sessão (o Palco guarda o dos vídeos que estão na Fila)
      */
     public MediaRelay(Path tmpDir, java.util.function.Predicate<String> keepBuffer) throws IOException {
+        this(tmpDir, keepBuffer, null);
+    }
+
+    /**
+     * Relay com o cache local (Fase C) como fonte da verdade: o que já está em
+     * disco ({@code <dados do usuário>/cache}) é emprestado para a sessão e
+     * devolvido a ele ao fechar — inclusive o que foi baixado durante a
+     * reprodução. Sem cache ({@code null}) o relay usa o cache de reprodução
+     * antigo em {@code tmp/}.
+     */
+    public MediaRelay(Path tmpDir, java.util.function.Predicate<String> keepBuffer,
+                      br.com.palco.cache.MediaCache cache) throws IOException {
+        this.cache = cache;
         this.dir = tmpDir.resolve("relay");
         Files.createDirectories(dir);
         cleanDir(dir);
@@ -111,7 +125,26 @@ public final class MediaRelay implements AutoCloseable {
         Path seedAudio = null;
         long knownVideoTotal = stream.totalBytes();
         long knownAudioTotal = 0;
-        if (cacheKey != null) {
+        br.com.palco.cache.MediaCache.Lease lease = null;
+        if (cacheKey != null && cache != null) {
+            // Fase C: o cache local (disco) é a fonte da verdade. O que houver
+            // guardado para este formato vira o começo do buffer da sessão e
+            // volta para o cache (com o que for baixado) quando ela fechar.
+            lease = cache.lease(cacheKey);
+            if (lease != null) {
+                lease.expectAudio(!audioUrls.isEmpty())
+                        .describe(br.com.palco.cache.MediaCache.videoIdOf(cacheKey), stream.title(),
+                                br.com.palco.cache.MediaCache.qualityOf(cacheKey));
+                seedVideo = lease.video();
+                seedAudio = lease.audio();
+                if (knownVideoTotal <= 0 && lease.totalVideo() > 0) {
+                    knownVideoTotal = lease.totalVideo();
+                }
+                if (lease.totalAudio() > 0) {
+                    knownAudioTotal = lease.totalAudio();
+                }
+            }
+        } else if (cacheKey != null) {
             // 1) O buffer guardado de quando o vídeo tocou antes (pode estar
             //    inteiro): é o que deixa o mesmo vídeo abrir sem baixar tudo de novo.
             // 2) A pré-carga dos primeiros bytes (item da fila ainda não tocado).
@@ -162,7 +195,7 @@ public final class MediaRelay implements AutoCloseable {
                 }
             }
             RelaySession session = new RelaySession(id, prefix + "v", video, audio == null ? null : prefix + "a", audio,
-                    () -> sessions.remove(id), cacheKey, buffers);
+                    () -> sessions.remove(id), cacheKey, buffers, lease);
             sessions.put(id, session);
             return session;
         } catch (IOException e) {
@@ -193,7 +226,7 @@ public final class MediaRelay implements AutoCloseable {
      * cabeçalhos (ou não trouxe User-Agent/Referer), completa com os padrão de
      * navegador de computador, que era o comportamento antigo.
      */
-    static Map<String, String> headersFor(ResolvedStream stream, boolean audio) {
+    public static Map<String, String> headersFor(ResolvedStream stream, boolean audio) {
         Map<String, String> out = new java.util.LinkedHashMap<>();
         Map<String, String> source = audio && stream != null && !stream.audioHeaders().isEmpty()
                 ? stream.audioHeaders()

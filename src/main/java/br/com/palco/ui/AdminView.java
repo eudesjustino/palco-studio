@@ -65,6 +65,10 @@ public final class AdminView extends VBox {
     private final ComboBox<String> videoEngine = new ComboBox<>();
     private final Label engineStatus = new Label();
     private final Label sourceStatus = new Label();
+    private final ToggleSwitch cultoMode = new ToggleSwitch();
+    private final Spinner<Integer> cacheMaxMb = new Spinner<>();
+    private final Spinner<Integer> cachePrefetchSeconds = new Spinner<>();
+    private final Label cacheStatus = new Label();
     private final Label dataDirLabel = new Label();
 
     private boolean loading;
@@ -152,6 +156,16 @@ public final class AdminView extends VBox {
         pluginPort.setMaxWidth(96);
         pluginPort.getStyleClass().add("dialog-field");
         searchLimit.setPrefWidth(110);
+        cacheMaxMb.setValueFactory(new SpinnerValueFactory.IntegerSpinnerValueFactory(256, 102_400, 2048, 256));
+        cacheMaxMb.setEditable(false);
+        cacheMaxMb.getStyleClass().add("palco-spinner");
+        cacheMaxMb.setPrefWidth(140);
+        cachePrefetchSeconds.setValueFactory(new SpinnerValueFactory.IntegerSpinnerValueFactory(3, 120, 10, 1));
+        cachePrefetchSeconds.setEditable(false);
+        cachePrefetchSeconds.getStyleClass().add("palco-spinner");
+        cachePrefetchSeconds.setPrefWidth(120);
+        cacheStatus.getStyleClass().add("status-value");
+        cacheStatus.setWrapText(true);
 
         for (TextField field : new TextField[]{downloadDir}) {
             field.getStyleClass().add("palco-field");
@@ -533,6 +547,18 @@ public final class AdminView extends VBox {
                         + "preferido e é tentado primeiro nas próximas vezes; um plano recusado pelo servidor de vídeo "
                         + "fica 10 minutos atrás dos outros.", sourceStatus),
                 new HBox(resetSourcesButton()),
+                groupTitle("Cache local"),
+                settingRow("Uso do cache", "O que o Palco já baixou dos vídeos fica em disco (pasta cache, dentro dos dados do "
+                        + "aplicativo) e sobrevive ao fechamento: o vídeo abre com o que já está guardado. Os fixados "
+                        + "nunca saem do cache por falta de espaço.", cacheStatus),
+                settingRow("Modo culto", "Fixa a Fila inteira e guarda cada vídeo por inteiro, em ordem, para a fila "
+                        + "tocar sem internet. Vale ao salvar as alterações.", cultoMode),
+                settingRow("Tamanho máximo (MB)", "Teto de espaço do cache local. Acima dele sai primeiro o vídeo usado "
+                        + "há mais tempo — nunca os fixados nem o que está tocando.", cacheMaxMb),
+                settingRow("Pré-carga por item (s)", "Quantos segundos de vídeo são guardados de cada item da Fila "
+                        + "quando ele entra. Itens fixados (ou com o modo culto ligado) são guardados por inteiro.",
+                        cachePrefetchSeconds),
+                new HBox(8, clearCacheButton(), openCacheButton()),
                 groupTitle("Diagnóstico"),
                 settingRow("Pasta de dados", "Configurações, miniaturas, downloads e logs ficam aqui.", dataDirLabel),
                 new HBox(openFolder)
@@ -551,6 +577,60 @@ public final class AdminView extends VBox {
             host.toast("Histórico dos planos de acesso apagado: o acesso padrão volta a ser o primeiro.", ToastType.INFO);
         });
         return reset;
+    }
+
+    /** Limpa o cache local; os vídeos fixados (e o que está tocando) ficam. */
+    private Button clearCacheButton() {
+        Button clear = Ui.button("Limpar cache (mantém fixados)", "trash", "btn", "btn-ghost", "btn-compact");
+        clear.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
+        Ui.tooltip(clear, "Apaga do cache local o que não está fixado nem tocando agora");
+        clear.setOnAction(event -> {
+            long freed = ctx.playback.cache().clear(true);
+            refreshStatus();
+            host.toast(freed > 0
+                    ? "Cache local limpo: " + cacheMb(freed) + " liberados (fixados mantidos)."
+                    : "Nada para limpar: o cache só tem fixados ou itens em uso.", ToastType.INFO);
+        });
+        return clear;
+    }
+
+    private Button openCacheButton() {
+        Button open = Ui.button("Abrir pasta", "folder", "btn", "btn-ghost", "btn-compact");
+        open.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
+        open.setOnAction(event -> host.openPath(ctx.playback.cache().dir()));
+        return open;
+    }
+
+    /** Texto do grupo "Cache local": espaço usado, vídeos, completos, fixados e em uso. */
+    private void refreshCacheStatus() {
+        br.com.palco.cache.MediaCache.Stats st = ctx.playback.cache().stats();
+        StringBuilder text = new StringBuilder();
+        if (st.bytes() <= 0) {
+            text.append("Vazio — nada guardado ainda");
+        } else {
+            text.append(cacheMb(st.bytes())).append(" de ").append(cacheMb(st.maxBytes()))
+                    .append(" · ").append(st.videos()).append(st.videos() == 1 ? " vídeo" : " vídeos")
+                    .append(" (").append(st.complete()).append(" completo").append(st.complete() == 1 ? "" : "s").append(")");
+            if (st.pinned() > 0) {
+                text.append(" · ").append(st.pinned()).append(" fixado").append(st.pinned() == 1 ? "" : "s");
+            }
+            if (st.inUse() > 0) {
+                text.append(" · ").append(st.inUse()).append(" em uso agora");
+            }
+        }
+        if (ctx.playback.cultoMode()) {
+            text.append(" · modo culto ligado");
+        }
+        cacheStatus.setText(text.toString());
+        cacheStatus.getStyleClass().removeAll("ok", "warn", "error");
+        cacheStatus.getStyleClass().add(st.bytes() > st.maxBytes() ? "warn" : "ok");
+    }
+
+    private static String cacheMb(long bytes) {
+        if (bytes >= 1024L * 1024L * 1024L) {
+            return String.format(java.util.Locale.forLanguageTag("pt-BR"), "%.1f GB", bytes / (1024.0 * 1024.0 * 1024.0));
+        }
+        return Math.round(bytes / (1024.0 * 1024.0)) + " MB";
     }
 
     /** Texto do grupo "Fontes do YouTube": plano preferido (grudado) e planos de castigo. */
@@ -680,6 +760,9 @@ public final class AdminView extends VBox {
             pluginEnabled.setSelected(s.pluginEnabled);
             pluginPort.setText(String.valueOf(s.pluginPort));
             videoEngine.getSelectionModel().select(engineIndex(s.videoEngine));
+            cultoMode.setSelected(s.cultoMode);
+            cacheMaxMb.getValueFactory().setValue(s.cacheMaxMb);
+            cachePrefetchSeconds.getValueFactory().setValue(s.cachePrefetchSeconds);
         } finally {
             loading = false;
         }
@@ -713,6 +796,9 @@ public final class AdminView extends VBox {
         s.pluginEnabled = pluginEnabled.isSelected();
         s.pluginPort = parsePort(pluginPort.getText(), current.pluginPort);
         s.videoEngine = engineValue(videoEngine.getSelectionModel().getSelectedIndex());
+        s.cultoMode = cultoMode.isSelected();
+        s.cacheMaxMb = cacheMaxMb.getValue();
+        s.cachePrefetchSeconds = cachePrefetchSeconds.getValue();
         s.validate();
         return s;
     }
@@ -737,6 +823,11 @@ public final class AdminView extends VBox {
         }
         if (!java.util.Objects.equals(before.videoEngine, updated.videoEngine)) {
             host.toast("O motor de vídeo será aplicado na próxima abertura do aplicativo.", ToastType.INFO);
+        }
+        if (before.cultoMode != updated.cultoMode) {
+            host.toast(updated.cultoMode
+                    ? "Modo culto ligado: a Fila inteira será guardada no cache local, em ordem, para tocar sem internet."
+                    : "Modo culto desligado: os itens da Fila que não estão fixados voltam a poder sair do cache.", ToastType.INFO);
         }
     }
 
@@ -777,6 +868,7 @@ public final class AdminView extends VBox {
         }
         dataDirLabel.setText(ctx.paths.dataDir().toString());
         refreshSourceStatus();
+        refreshCacheStatus();
 
         pluginStatus.getStyleClass().removeAll("ok", "warn", "error");
         if (!ctx.settings().pluginEnabled) {

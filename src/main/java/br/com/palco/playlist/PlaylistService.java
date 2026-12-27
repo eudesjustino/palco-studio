@@ -93,6 +93,23 @@ public final class PlaylistService {
         return true;
     }
 
+    /**
+     * Fixa (ou solta) um item da Fila no cache local. Dispara a atualização das
+     * telas e a gravação da Fila (o pino vive no próprio item).
+     */
+    public boolean setPinned(int index, boolean pinned) {
+        if (index < 0 || index >= items.size()) {
+            return false;
+        }
+        Video video = items.get(index);
+        if (video == null || video.pinned == pinned) {
+            return false;
+        }
+        video.pinned = pinned;
+        items.set(index, video);
+        return true;
+    }
+
     public boolean remove(int index) {
         if (index < 0 || index >= items.size()) {
             return false;

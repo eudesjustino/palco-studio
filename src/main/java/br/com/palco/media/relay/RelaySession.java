@@ -24,6 +24,8 @@ public final class RelaySession implements AutoCloseable {
     /** Chave do stream (vídeo@altura) e onde guardar o buffer ao fechar; null = não guarda. */
     private final String cacheKey;
     private final BufferStore buffers;
+    /** Cache local (Fase C): quando presente, é ele quem guarda o buffer ao fechar. */
+    private final br.com.palco.cache.MediaCache.Lease lease;
 
     RelaySession(String id, String videoUrl, RelayTrack video, String audioUrl, RelayTrack audio, Runnable onClose) {
         this(id, videoUrl, video, audioUrl, audio, onClose, null, null);
@@ -31,6 +33,12 @@ public final class RelaySession implements AutoCloseable {
 
     RelaySession(String id, String videoUrl, RelayTrack video, String audioUrl, RelayTrack audio, Runnable onClose,
                  String cacheKey, BufferStore buffers) {
+        this(id, videoUrl, video, audioUrl, audio, onClose, cacheKey, buffers, null);
+    }
+
+    RelaySession(String id, String videoUrl, RelayTrack video, String audioUrl, RelayTrack audio, Runnable onClose,
+                 String cacheKey, BufferStore buffers, br.com.palco.cache.MediaCache.Lease lease) {
+        this.lease = lease;
         this.id = id;
         this.video = video;
         this.audio = audio;
@@ -179,6 +187,12 @@ public final class RelaySession implements AutoCloseable {
                 } catch (RuntimeException ignored) {
                 }
             }
+            if (lease != null) {
+                try {
+                    lease.release();
+                } catch (RuntimeException ignored) {
+                }
+            }
             onClose.run();
         }
     }
@@ -191,6 +205,20 @@ public final class RelaySession implements AutoCloseable {
      * então não serve de prefixo e é descartado como antes.
      */
     private void preserve(RelayTrack track, String kind) {
+        if (lease != null) {
+            // Cache local: o que a sessão baixou desde o byte 0 volta para o
+            // cache (completo ou não). Um erro no meio não invalida os bytes
+            // já baixados; um seek para fora do começo, sim.
+            if (track.baseOffset() != 0 || track.buffered() <= 0) {
+                track.close();
+                return;
+            }
+            track.close(true);
+            lease.put(kind, track.file(), track.total());
+            br.com.palco.core.Diag.log("relay", "cache local: " + lease.key() + " (" + kind + ") guardado com "
+                    + (track.buffered() / 1024) + " KB");
+            return;
+        }
         boolean keep = buffers != null && cacheKey != null
                 && track.baseOffset() == 0 && track.buffered() > 0 && track.error() == null;
         if (!keep) {

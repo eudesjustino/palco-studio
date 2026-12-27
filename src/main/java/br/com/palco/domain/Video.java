@@ -28,6 +28,11 @@ public class Video {
      * Quando preenchido, o item da fila toca direto do disco, sem internet.
      */
     public String localPath = "";
+    /**
+     * Item fixado no cache local (Fase C): não sai do cache por falta de
+     * espaço e é pré-carregado por inteiro. Persistido com a Fila.
+     */
+    public boolean pinned;
 
     public Video() {
     }

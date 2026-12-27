@@ -267,6 +267,11 @@ public final class QueueView extends VBox {
         if (video.live) {
             badges.getChildren().add(tag("AO VIVO", "tag-live"));
         }
+        // Pino efetivo: o item fixado na Fila ou qualquer item com o modo culto ligado.
+        boolean pinnedNow = video.pinned || ctx.playback.cache().pinned(video.id);
+        if (pinnedNow) {
+            badges.getChildren().add(tag("FIXADO NO CACHE", "tag-selected"));
+        }
         if (!badges.getChildren().isEmpty()) {
             info.getChildren().add(badges);
         }
@@ -338,6 +343,21 @@ public final class QueueView extends VBox {
             host.toast("Link copiado: " + link, ToastType.INFO);
         });
 
+        Button pin = pinnedNow
+                ? Ui.iconButton("pin", "Fixado no cache local: guarda o vídeo inteiro e não sai por espaço", "btn", "btn-soft", "btn-icon", "btn-small")
+                : Ui.iconButton("pin", "Fixar no cache local: guarda o vídeo inteiro e não sai por espaço", "btn", "btn-ghost", "btn-icon", "btn-small");
+        pin.setOnAction(event -> {
+            if (ctx.playback.cultoMode()) {
+                host.toast("Modo culto ligado: todos os itens da Fila estão fixados. Desligue o modo culto na Administração para soltar.",
+                        ToastType.INFO);
+                return;
+            }
+            boolean pinned = ctx.playback.togglePin(index);
+            host.toast(pinned
+                    ? "Item fixado no cache local: será guardado por inteiro e não sai por espaço."
+                    : "Item solto: volta a poder sair do cache local por espaço.", ToastType.INFO);
+        });
+
         Button remove = Ui.iconButton("trash", "Remover da fila (apaga o arquivo baixado, se houver)",
                 "btn", "btn-ghost", "btn-icon", "btn-small", "btn-danger-hover");
         remove.setOnAction(event -> removeFromQueue(video, index));
@@ -367,10 +387,10 @@ public final class QueueView extends VBox {
 
         // Espaço generoso entre os botões (e um respiro antes de remover) para não
         // clicar no botão errado ao passar o mouse.
-        for (Button action : List.of(up, down, edit, preview, show, copyLink, download, remove)) {
+        for (Button action : List.of(up, down, edit, pin, preview, show, copyLink, download, remove)) {
             action.getStyleClass().add("queue-action");
         }
-        HBox actions = new HBox(10, up, down, edit, preview, show, copyLink, download, dlBox, remove);
+        HBox actions = new HBox(10, up, down, edit, pin, preview, show, copyLink, download, dlBox, remove);
         actions.setAlignment(Pos.CENTER_RIGHT);
         HBox.setMargin(remove, new Insets(0, 0, 0, 12));
 

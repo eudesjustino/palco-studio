@@ -287,6 +287,10 @@ public final class PlaybackService {
     private volatile long showTotalBytes;
     /** Relay local (criado sob demanda): baixa o stream e o entrega ao VLC por 127.0.0.1. */
     private MediaRelay mediaRelay;
+    /** Cache local (Fase C): fonte da verdade do que já está em disco. */
+    private final br.com.palco.cache.MediaCache cache;
+    /** Modo culto: a Fila inteira é fixada e guardada no cache para tocar sem internet. */
+    private volatile boolean cultoMode;
     private RelaySession previewRelay;
     /** Stream resolvido que a prévia está tocando (o show assume o mesmo relay quando o vídeo vai para o telão). */
     private ResolvedStream previewStream;
@@ -377,11 +381,85 @@ public final class PlaybackService {
         this.appHome = appHome;
         this.relayTmp = relayTmp;
         AppSettings s = settings.get();
+        // O cache local fica ao lado da pasta de trabalho (<dados do usuário>/cache),
+        // não dentro de tmp/: ele sobrevive ao fechamento do app.
+        Path cacheDir = cacheDirFor(relayTmp);
+        this.cache = new br.com.palco.cache.MediaCache(cacheDir, s.cacheMaxMb * br.com.palco.cache.MediaCache.MB);
+        this.cultoMode = s.cultoMode;
         this.showVolume.set(s.showVolume);
         this.showMuted.set(s.showMuted);
         this.previewVolume = s.previewVolume;
         FadeOut.setDefaultMillis(s.fadeOutMs);
         watchQueueForPrefetch();
+    }
+
+    /** Pasta do cache local: {@code <dados do usuário>/cache} quando a de trabalho é {@code .../tmp}. */
+    static Path cacheDirFor(Path relayTmp) {
+        Path name = relayTmp.getFileName();
+        if (name != null && "tmp".equals(name.toString()) && relayTmp.getParent() != null) {
+            return relayTmp.getParent().resolve("cache");
+        }
+        return relayTmp.resolve("cache");
+    }
+
+    /** Cache local de mídia (manifesto, pré-carga, pinos) — usado pela Administração. */
+    public br.com.palco.cache.MediaCache cache() {
+        return cache;
+    }
+
+    public boolean cultoMode() {
+        return cultoMode;
+    }
+
+    /**
+     * Modo culto (Administração → Cache local): fixa todos os vídeos da Fila e
+     * pré-carrega cada um por inteiro, em ordem, para que a fila toque sem
+     * internet. Desligar solta os pinos (menos os fixados um a um na Fila).
+     */
+    public void setCultoMode(boolean on) {
+        if (cultoMode == on) {
+            return;
+        }
+        cultoMode = on;
+        for (Video video : new ArrayList<>(playlist.items())) {
+            if (video == null || video.id == null || video.id.isBlank() || video.isLocalFile()) {
+                continue;
+            }
+            boolean keep = on || video.pinned;
+            cache.pin(video.id, keep);
+            if (on && downloadStore.find(video.id).isEmpty()) {
+                prefetchQueuedItem(video);
+            }
+        }
+        Diag.log("play", "Modo culto " + (on ? "ligado: Fila inteira será guardada no cache local" : "desligado"));
+    }
+
+    /**
+     * Fixa (ou solta) um item da Fila: fixado não sai do cache por falta de
+     * espaço e é pré-carregado por inteiro. O pino fica no próprio item
+     * ({@code Video.pinned}), persistido com a Fila.
+     */
+    public boolean togglePin(int index) {
+        if (index < 0 || index >= playlist.items().size()) {
+            return false;
+        }
+        Video video = playlist.items().get(index);
+        if (video == null || video.id == null || video.id.isBlank()) {
+            return false;
+        }
+        boolean pinned = !video.pinned;
+        playlist.setPinned(index, pinned);
+        boolean keep = pinned || cultoMode;
+        cache.pin(video.id, keep);
+        if (keep) {
+            if (!video.isLocalFile() && downloadStore.find(video.id).isEmpty()) {
+                prefetchQueuedItem(video);
+            }
+            Diag.log("play", "Fila: " + video.id + " fixado no cache local");
+        } else {
+            Diag.log("play", "Fila: " + video.id + " solto (volta a poder sair por espaço)");
+        }
+        return pinned;
     }
 
     /**
@@ -400,7 +478,10 @@ public final class PlaybackService {
                 }
                 if (change.wasRemoved()) {
                     for (Video video : change.getRemoved()) {
-                        forgetQueuedBuffer(video);
+                        // Um item substituído por ele mesmo (renomear, fixar) continua na Fila.
+                        if (video == null || video.id == null || !playlist.contains(video.id)) {
+                            forgetQueuedBuffer(video);
+                        }
                     }
                 }
             }
@@ -426,6 +507,9 @@ public final class PlaybackService {
         try {
             relay.buffers().removeVideo(video.id);
             relay.prefetch().removeVideo(video.id);
+            // O pino é do item da Fila: saiu da Fila, sai o pino também.
+            cache.pin(video.id, false);
+            cache.removeVideo(video.id);
         } catch (RuntimeException ignored) {
         }
     }
@@ -469,12 +553,13 @@ public final class PlaybackService {
             if (stream == null || stream.local() || stream.cacheKey() == null) {
                 return;
             }
-            // Espera até 30 s por item: se a rede estiver lenta, o download
-            // continua em segundo plano e o próximo item da Fila já começa.
-            boolean done = relay().prefetch().startAndWait(stream.cacheKey(), stream,
-                    PrefetchCache.DEFAULT_BYTES, 30_000);
-            Diag.log("play", "Fila: pré-carga de " + video.id + (done ? " pronta" : " em andamento")
-                    + " (" + profileLabel(stream, null) + ")");
+            // Cache local (Fase C): guarda ~10 s de vídeo (ou o vídeo inteiro,
+            // no modo culto ou fixado). Espera até 30 s por item: se a rede
+            // estiver lenta, o download continua em segundo plano e o próximo
+            // item da Fila já começa.
+            br.com.palco.cache.MediaCache.PrefetchResult r = cachePrefetch(video, stream, 30_000);
+            Diag.log("play", "Fila: pré-carga de " + video.id + (r.complete() ? " completa" : r.bytes() > 0 ? " pronta" : " não iniciou")
+                    + " (" + (r.bytes() / (1024 * 1024)) + " MB no cache local, " + profileLabel(stream, null) + ")");
         } catch (RuntimeException e) {
             Diag.log("play", "Fila: pré-carga de " + video.id + " não iniciou (" + messageOf(e) + ")");
         }
@@ -1012,7 +1097,7 @@ public final class PlaybackService {
             try {
                 // O relay guarda o buffer (cache de reprodução) dos vídeos que
                 // continuam na Fila: tocar o mesmo vídeo de novo não baixa tudo.
-                mediaRelay = new MediaRelay(relayTmp, id -> playlist.contains(id));
+                mediaRelay = new MediaRelay(relayTmp, id -> playlist.contains(id), cache);
                 Diag.log("play", "Relay local iniciado em 127.0.0.1:" + mediaRelay.port());
             } catch (IOException e) {
                 throw new IllegalStateException("Não foi possível abrir o buffer local de vídeo: " + e.getMessage(), e);
@@ -2199,6 +2284,21 @@ public final class PlaybackService {
     }
 
     /**
+     * Pré-carga de um item da Fila no cache local: {@code ~cachePrefetchSeconds}
+     * de vídeo (padrão 10 s), ou o vídeo inteiro quando o item está fixado ou
+     * o modo culto está ligado. Sem prazo para o vídeo inteiro (só para se o
+     * item sair da Fila ou o app fechar); com prazo para a pré-carga parcial.
+     */
+    private br.com.palco.cache.MediaCache.PrefetchResult cachePrefetch(Video video, ResolvedStream stream, long timeoutMs) {
+        AppSettings s = settings.get();
+        boolean full = cultoMode || video.pinned || cache.pinned(video.id);
+        long seconds = Math.max(1, s.cachePrefetchSeconds);
+        return cache.prefetch(stream.cacheKey(), video.title, stream, video.durationSeconds, seconds, full,
+                br.com.palco.cache.MediaCache.PRIORITY_NORMAL, full ? 0 : timeoutMs,
+                () -> !playlist.contains(video.id));
+    }
+
+    /**
      * Pré-carga do próximo item da fila: resolve o link e baixa os primeiros
      * megabytes em segundo plano enquanto o vídeo atual toca. Quando o próximo
      * começar, o relay adota esses bytes como começo do cache e o vídeo abre
@@ -2219,8 +2319,11 @@ public final class PlaybackService {
                 if (nextStream == null || nextStream.local() || nextStream.cacheKey() == null) {
                     return;
                 }
-                relay().prefetch().start(nextStream.cacheKey(), nextStream, PrefetchCache.DEFAULT_BYTES);
-                Diag.log("play", "Próximo item " + next.id + ": pré-carga iniciada (" + profileLabel(nextStream, null) + ")");
+                // O próximo item é o mais urgente da Fila: prioridade normal, mas
+                // entra na frente dos outros porque o worker é um só.
+                br.com.palco.cache.MediaCache.PrefetchResult r = cachePrefetch(next, nextStream, 20_000);
+                Diag.log("play", "Próximo item " + next.id + ": pré-carga " + (r.complete() ? "completa" : "iniciada")
+                        + " no cache local (" + profileLabel(nextStream, null) + ")");
             } catch (RuntimeException e) {
                 Diag.log("play", "Próximo item " + next.id + ": pré-carga não iniciou (" + messageOf(e) + ")");
             }
@@ -3498,6 +3601,10 @@ public final class PlaybackService {
     public void applySettings() {
         AppSettings s = settings.get();
         FadeOut.setDefaultMillis(s.fadeOutMs);
+        cache.setMaxBytes(Math.max(0, s.cacheMaxMb) * br.com.palco.cache.MediaCache.MB);
+        if (s.cultoMode != cultoMode) {
+            setCultoMode(s.cultoMode);
+        }
         if (showWindow != null) {
             showWindow.setAlwaysOnTop(s.showAlwaysOnTop);
             showWindow.setSameScreenAsOperator(s.operatorScreen == s.showScreen);
@@ -3717,6 +3824,10 @@ public final class PlaybackService {
                 relay.close();
             } catch (RuntimeException ignored) {
             }
+        }
+        try {
+            cache.close();
+        } catch (RuntimeException ignored) {
         }
         executor.shutdownNow();
     }
