@@ -218,7 +218,9 @@ public final class PreviewModal extends VBox {
         previewVolume.setPrefWidth(130);
         previewVolume.setMinWidth(80);
         previewVolume.getStyleClass().add("volume-slider");
-        previewVolume.setValue(ctx.settings().previewVolume);
+        // O volume da prévia é o último escolhido pelo operador (fica salvo e
+        // cada vídeo da prévia já começa com ele).
+        previewVolume.setValue(ctx.playback.previewVolume());
         previewVolume.valueProperty().addListener((obs, old, value) -> ctx.playback.setPreviewVolume((int) Math.round(value.doubleValue())));
         Ui.tooltip(previewVolume, "Volume da prévia");
 

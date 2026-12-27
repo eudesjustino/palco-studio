@@ -11,15 +11,19 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Predicate;
 
 /**
- * Pré-carga do próximo item da Fila: enquanto um vídeo toca, os primeiros
- * megabytes do próximo (se online) são baixados em segundo plano para
- * {@code <tmp>/prefetch}. Quando o item começa, o relay adota esses bytes como
- * o começo do próprio cache e continua o download do ponto onde a pré-carga
- * parou — o vídeo abre quase na hora, como se já estivesse no buffer.
+ * Pré-carga dos itens da Fila: os primeiros megabytes de cada vídeo (se
+ * online) são baixados em segundo plano para {@code <tmp>/prefetch}. Quando o
+ * item começa (prévia ou show), o relay adota esses bytes como o começo do
+ * próprio cache e continua o download do ponto onde a pré-carga parou — o
+ * vídeo abre quase na hora, como se já estivesse no buffer.
  *
  * <p>Os arquivos são apagados ao abrir/fechar o app e quando ficam velhos
  * (TTL), para não ocupar disco com pré-cargas que nunca foram usadas.</p>
@@ -28,7 +32,9 @@ public final class PrefetchCache implements AutoCloseable {
     /** Quantos bytes de cada faixa são baixados por item (vídeo e áudio DASH). */
     public static final long DEFAULT_BYTES = 6L * 1024 * 1024;
     /** Pré-carga que não foi usada em nenhum item até este tempo é descartada. */
-    private static final long TTL_MS = 10 * 60 * 1000L;
+    private static final long TTL_MS = 45 * 60 * 1000L;
+    /** Teto de faixas guardadas (cada item DASH ocupa duas): as mais velhas saem primeiro. */
+    private static final int MAX_ENTRIES = 40;
 
     private static final class Entry {
         final String key;
@@ -51,9 +57,16 @@ public final class PrefetchCache implements AutoCloseable {
     private final Path dir;
     private final Map<String, Entry> entries = new ConcurrentHashMap<>();
     private volatile boolean closed;
+    /** Diz se a pré-carga de um vídeo deve ficar guardada (ex.: ainda está na Fila). */
+    private final Predicate<String> keep;
 
     public PrefetchCache(Path tmpDir) throws IOException {
+        this(tmpDir, id -> true);
+    }
+
+    public PrefetchCache(Path tmpDir, Predicate<String> keep) throws IOException {
         this.dir = tmpDir.resolve("prefetch");
+        this.keep = keep == null ? id -> true : keep;
         Files.createDirectories(dir);
         clean(dir);
     }
@@ -90,6 +103,86 @@ public final class PrefetchCache implements AutoCloseable {
         }
         Thread t = Thread.ofVirtual().name("palco-prefetch-" + trackKey).start(() -> download(e, url, bytes));
         e.thread = t;
+    }
+
+    /**
+     * Como {@link #start(String, ResolvedStream, long)}, mas espera as faixas
+     * terminarem de baixar (ou o tempo limite). A fila usa isso para
+     * pré-carregar um item de cada vez, sem várias conexões disputando a banda
+     * com o vídeo que está tocando.
+     *
+     * @return {@code true} se todas as faixas terminaram dentro do tempo
+     */
+    public boolean startAndWait(String key, ResolvedStream stream, long bytes, long timeoutMs) {
+        if (closed || key == null || stream == null || stream.local() || stream.mediaUrl() == null) {
+            return false;
+        }
+        start(key, stream, bytes);
+        long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+        List<String> tracks = new ArrayList<>();
+        tracks.add(key + "|v");
+        if (stream.hasAudio()) {
+            tracks.add(key + "|a");
+        }
+        boolean allDone = true;
+        for (String track : tracks) {
+            Entry e = entries.get(track);
+            if (e == null) {
+                continue; // já existia pronta (ou foi descartada)
+            }
+            Thread t = e.thread;
+            long spin = System.currentTimeMillis() + 200;
+            while (t == null && System.currentTimeMillis() < spin) {
+                Thread.onSpinWait();
+                t = e.thread;
+            }
+            while (t != null && t.isAlive()) {
+                if (entries.get(track) != e) {
+                    break; // o relay já tomou a pré-carga para tocar
+                }
+                long left = deadline - System.currentTimeMillis();
+                if (left <= 0) {
+                    allDone = false;
+                    break;
+                }
+                try {
+                    t.join(Math.min(left, 250));
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                t = e.thread;
+            }
+        }
+        return allDone;
+    }
+
+    /** Há pré-carga (pronta ou em andamento) para a chave? */
+    public boolean has(String key) {
+        return key != null && entries.containsKey(key + "|v");
+    }
+
+    /** Cancela e apaga a pré-carga de um vídeo que saiu da Fila. */
+    public void removeVideo(String videoId) {
+        if (videoId == null || videoId.isBlank()) {
+            return;
+        }
+        for (String key : new ArrayList<>(entries.keySet())) {
+            if (BufferStore.videoIdOf(key).equals(videoId)) {
+                Entry e = entries.remove(key);
+                if (e != null) {
+                    e.cancelled = true;
+                    InputStream in = e.in;
+                    if (in != null) {
+                        try {
+                            in.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                    deleteQuietly(e);
+                }
+            }
+        }
     }
 
     private void download(Entry e, String url, long bytes) {
@@ -199,11 +292,32 @@ public final class PrefetchCache implements AutoCloseable {
     /** Descarta pré-cargas velhas que nunca foram usadas. */
     private void cleanupExpired() {
         long now = System.currentTimeMillis();
+        List<Entry> finished = new ArrayList<>();
         for (Map.Entry<String, Entry> me : entries.entrySet()) {
             Entry e = me.getValue();
             Thread t = e.thread;
-            if (now - e.startedAt > TTL_MS && (t == null || !t.isAlive())) {
+            boolean done = t != null && !t.isAlive();
+            // Item que continua na Fila não expira: é o buffer que faz o vídeo
+            // abrir na hora quando o operador tocar de novo.
+            boolean stillWanted = keep.test(BufferStore.videoIdOf(e.key));
+            if (now - e.startedAt > TTL_MS && done && !stillWanted) {
                 if (entries.remove(me.getKey(), e)) {
+                    deleteQuietly(e);
+                }
+            } else if (done) {
+                finished.add(e);
+            }
+        }
+        if (entries.size() > MAX_ENTRIES) {
+            finished.sort(Comparator.comparingLong(x -> x.startedAt));
+            for (Entry e : finished) {
+                if (entries.size() <= MAX_ENTRIES) {
+                    break;
+                }
+                if (keep.test(BufferStore.videoIdOf(e.key)) && entries.size() <= MAX_ENTRIES * 2) {
+                    continue; // os itens da Fila saem por último
+                }
+                if (entries.remove(e.key, e)) {
                     deleteQuietly(e);
                 }
             }

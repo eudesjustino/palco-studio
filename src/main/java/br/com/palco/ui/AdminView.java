@@ -3,8 +3,8 @@ package br.com.palco.ui;
 import br.com.palco.AppContext;
 import br.com.palco.core.AppSettings;
 import br.com.palco.domain.ScreenOption;
+import br.com.palco.media.ShowIdleImage;
 import br.com.palco.tools.BinaryManager;
-import br.com.palco.ytdlp.YtDlpUpdater;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -49,21 +49,17 @@ public final class AdminView extends VBox {
     private final ComboBox<String> quality = new ComboBox<>();
     private final Slider showVolume = new Slider(0, 100, 80);
     private final Label showVolumeValue = new Label("80%");
+    private final Label showIdleImageName = new Label("Tela preta (padrão)");
+    private String showIdleImage = "";
     private final Spinner<Integer> searchLimit = new Spinner<>();
     private final Spinner<Integer> fadeOutMs = new Spinner<>();
     private final Spinner<Integer> showStopFadeMs = new Spinner<>();
-    private final TextField ytDlpPath = new TextField();
     private final TextField cookiesBrowser = new TextField();
     private final TextField cookiesFile = new TextField();
     private final TextField downloadDir = new TextField();
     private final ToggleSwitch pluginEnabled = new ToggleSwitch();
     private final TextField pluginPort = new TextField();
     private final Label pluginStatus = new Label();
-    private final Label ytDlpStatus = new Label();
-    private final Label ytDlpLatest = new Label("Consulte a última versão publicada do yt-dlp.");
-    private final Button ytDlpCheck = Ui.button("Verificar", "refresh", "btn", "btn-ghost", "btn-compact");
-    private final Button ytDlpUpdate = Ui.button("Atualizar yt-dlp", "download", "btn", "btn-soft", "btn-compact");
-    private final YtDlpUpdater ytDlpUpdater;
     private final BinaryManager binaries;
     private final Label ytDlpSummary = new Label("—");
     private final Label quickJsSummary = new Label("—");
@@ -72,13 +68,10 @@ public final class AdminView extends VBox {
     private final Label dataDirLabel = new Label();
 
     private boolean loading;
-    private volatile String latestYtDlp;
-    private volatile boolean updatingYtDlp;
 
     public AdminView(AppContext ctx, MainWindow host) {
         this.ctx = ctx;
         this.host = host;
-        this.ytDlpUpdater = new YtDlpUpdater(ctx.paths, ctx::settings);
         this.binaries = new BinaryManager(ctx.paths, ctx::settings, ctx.ytDlp);
         setSpacing(14);
         setPadding(new Insets(22, 30, 12, 30));
@@ -157,20 +150,16 @@ public final class AdminView extends VBox {
         pluginPort.getStyleClass().add("dialog-field");
         searchLimit.setPrefWidth(110);
 
-        for (TextField field : new TextField[]{ytDlpPath, cookiesBrowser, cookiesFile, downloadDir}) {
+        for (TextField field : new TextField[]{cookiesBrowser, cookiesFile, downloadDir}) {
             field.getStyleClass().add("palco-field");
             field.setPrefHeight(36);
         }
-        ytDlpPath.setPromptText("Automático (bin/yt-dlp.exe, PATH ou módulo Python)");
         cookiesBrowser.setPromptText("ex.: chrome, firefox, edge, brave (vazio = desativado)");
         cookiesFile.setPromptText("Caminho de um arquivo cookies.txt (opcional)");
         downloadDir.setPromptText("Padrão: pasta de dados do Palco");
-        HBox.setHgrow(ytDlpPath, Priority.ALWAYS);
         HBox.setHgrow(cookiesFile, Priority.ALWAYS);
         HBox.setHgrow(downloadDir, Priority.ALWAYS);
 
-        ytDlpStatus.getStyleClass().add("status-value");
-        ytDlpStatus.setWrapText(true);
         vlcStatus.getStyleClass().add("status-value");
         vlcStatus.setWrapText(true);
         dataDirLabel.getStyleClass().add("status-value");
@@ -295,10 +284,71 @@ public final class AdminView extends VBox {
                         showMirrorFrameExact),
                 settingRow("Qualidade máxima", "Limite de resolução usado ao tocar online e ao baixar.", quality),
                 settingRow("Volume padrão do show", "Volume inicial da tela do show (0 a 100).",
-                        new HBox(10, showVolume, showVolumeValue))
+                        new HBox(10, showVolume, showVolumeValue)),
+                settingRow("Imagem de espera do show",
+                        "Aparece na tela do show enquanto o vídeo carrega (depois de “Tocar no show”). "
+                                + "Sem imagem, a tela fica preta — é o padrão. Aceita PNG, JPG, GIF ou BMP.",
+                        buildIdleImageControls())
         );
         showVolumeValue.getStyleClass().add("slider-value");
         return panel;
+    }
+
+    private HBox buildIdleImageControls() {
+        showIdleImageName.getStyleClass().add("slider-value");
+        showIdleImageName.setPrefWidth(170);
+        showIdleImageName.setMinWidth(110);
+        showIdleImageName.setMaxWidth(170);
+        Button pick = Ui.button("Escolher imagem…", "monitor", "btn", "btn-soft", "btn-compact");
+        pick.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
+        Ui.tooltip(pick, "Escolher a imagem (PNG, JPG, GIF ou BMP) exibida na tela do show enquanto o vídeo carrega");
+        pick.setOnAction(event -> pickIdleImage());
+        Button black = Ui.button("Tela preta", "close", "btn", "btn-ghost", "btn-compact");
+        black.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
+        Ui.tooltip(black, "Voltar ao padrão: tela preta enquanto o vídeo carrega");
+        black.setOnAction(event -> {
+            showIdleImage = "";
+            refreshIdleImageName();
+        });
+        HBox box = new HBox(8, showIdleImageName, pick, black);
+        box.setAlignment(Pos.CENTER_RIGHT);
+        return box;
+    }
+
+    private void pickIdleImage() {
+        javafx.stage.FileChooser chooser = new javafx.stage.FileChooser();
+        chooser.setTitle("Imagem de espera da tela do show");
+        chooser.getExtensionFilters().addAll(
+                new javafx.stage.FileChooser.ExtensionFilter("Imagens (PNG, JPG, GIF, BMP)", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.bmp"),
+                new javafx.stage.FileChooser.ExtensionFilter("Todos os arquivos", "*.*"));
+        Path current = ShowIdleImage.fileOf(showIdleImage);
+        if (current != null && current.getParent() != null && java.nio.file.Files.isDirectory(current.getParent())) {
+            chooser.setInitialDirectory(current.getParent().toFile());
+        } else {
+            Path downloads = ctx.paths.resolveDownloadDir(ctx.settings().downloadDir);
+            if (java.nio.file.Files.isDirectory(downloads)) {
+                chooser.setInitialDirectory(downloads.toFile());
+            }
+        }
+        java.io.File picked = chooser.showOpenDialog(host.stage());
+        if (picked != null) {
+            showIdleImage = picked.getAbsolutePath();
+            refreshIdleImageName();
+        }
+    }
+
+    private void refreshIdleImageName() {
+        Path file = ShowIdleImage.fileOf(showIdleImage);
+        if (showIdleImage == null || showIdleImage.isBlank()) {
+            showIdleImageName.setText("Tela preta (padrão)");
+            Ui.tooltip(showIdleImageName, "Nenhuma imagem: a tela do show fica preta enquanto o vídeo carrega");
+        } else if (file == null) {
+            showIdleImageName.setText("Arquivo inválido");
+            Ui.tooltip(showIdleImageName, showIdleImage + " — use PNG, JPG, GIF ou BMP existente; a tela ficará preta");
+        } else {
+            showIdleImageName.setText(file.getFileName().toString());
+            Ui.tooltip(showIdleImageName, file.toString());
+        }
     }
 
     private VBox buildFadePanel() {
@@ -313,7 +363,7 @@ public final class AdminView extends VBox {
                                 + "a metade do vídeo.", fadeOutMs),
                 settingRow("Fade ao encerrar o show (ms)",
                         "Duração do fade quando você clica em “Encerrar show”, em milissegundos "
-                                + "(0 fecha na hora). Padrão: 700 (0,7 s). O Esc continua sem fechar o show.",
+                                + "(0 fecha na hora). Padrão: 700 (0,7 s). A tecla Esc encerra o show do mesmo jeito.",
                         showStopFadeMs)
         );
         return panel;
@@ -429,29 +479,10 @@ public final class AdminView extends VBox {
     }
 
     private VBox buildDependenciesPanel() {
-        VBox panel = panel("Busca e dependências",
-                "O Palco usa yt-dlp para buscar, resolver e baixar vídeos, e VLC para reproduzir. No pacote do Windows tudo já vem incluído.");
-
-        Button test = Ui.button("Testar yt-dlp", "refresh", "btn", "btn-ghost", "btn-compact");
-        test.setOnAction(event -> {
-            ytDlpStatus.setText("Testando yt-dlp...");
-            Thread.ofVirtual().name("palco-ytdlp-test").start(() -> {
-                ctx.ytDlp.probe();
-                Platform.runLater(this::refreshStatus);
-            });
-        });
-        ytDlpLatest.getStyleClass().add("status-value");
-        ytDlpLatest.setWrapText(true);
-        ytDlpCheck.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
-        ytDlpCheck.setOnAction(event -> checkYtDlpLatest());
-        Ui.tooltip(ytDlpCheck, "Consultar no GitHub qual é a última versão publicada do yt-dlp");
-        ytDlpUpdate.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
-        ytDlpUpdate.setDisable(true);
-        ytDlpUpdate.setOnAction(event -> updateYtDlp());
-        Ui.tooltip(ytDlpUpdate, "Baixar e instalar a última versão do yt-dlp, que é quem acompanha as mudanças do YouTube");
-        HBox ytdlpUpdateRow = new HBox(8, ytDlpLatest, ytDlpCheck, ytDlpUpdate);
-        ytdlpUpdateRow.setAlignment(Pos.CENTER_LEFT);
-        HBox.setHgrow(ytDlpLatest, Priority.ALWAYS);
+        // O yt-dlp (caminho, versão e atualização) fica no painel "Binários do
+        // aplicativo", acima; aqui ficam só cookies, downloads e diagnóstico.
+        VBox panel = panel("Cookies, downloads e diagnóstico",
+                "Verificação do YouTube (cookies), pasta dos downloads e o estado do player e do plugin.");
 
         downloadDir.setPrefWidth(210);
         downloadDir.setMinWidth(140);
@@ -478,21 +509,12 @@ public final class AdminView extends VBox {
         downloadRow.setAlignment(Pos.CENTER_LEFT);
         HBox.setHgrow(downloadDir, Priority.ALWAYS);
 
-        HBox ytdlpRow = new HBox(8, ytDlpPath, test);
-        ytdlpRow.setAlignment(Pos.CENTER_LEFT);
-        HBox.setHgrow(ytDlpPath, Priority.ALWAYS);
-
         Button openFolder = Ui.button("Abrir pasta de dados", "folder", "btn", "btn-ghost", "btn-compact");
         openFolder.setOnAction(event -> host.openPath(ctx.paths.dataDir()));
 
         panel.getChildren().addAll(
                 groupTitle("Busca"),
                 settingRow("Resultados por página", "Quantidade de vídeos em cada página da busca (4 a 50).", searchLimit),
-                groupTitle("yt-dlp (busca, resolução e download)"),
-                settingRow("Caminho do yt-dlp", "Deixe vazio para usar automaticamente o binário incluído no pacote, o PATH ou o módulo Python.", ytdlpRow),
-                settingRow("Status do yt-dlp", "Versão e caminho em uso pelo aplicativo.", ytDlpStatus),
-                settingRow("Atualizar yt-dlp", "O yt-dlp é a peça que se adapta às mudanças do YouTube. "
-                        + "Veja a versão em uso e a última publicada e atualize com um clique.", ytdlpUpdateRow),
                 groupTitle("Cookies e verificação do YouTube"),
                 settingRow("Cookies do navegador", "Se o YouTube pedir verificação anti-bot, informe o navegador (ex.: chrome, firefox, edge). "
                         + "Em branco, o Palco usa automaticamente o navegador padrão do computador quando o YouTube pedir.", cookiesBrowser),
@@ -597,10 +619,11 @@ public final class AdminView extends VBox {
             quality.getSelectionModel().select(qualityIndex(s.maxHeight));
             showVolume.setValue(s.showVolume);
             showVolumeValue.setText(Math.round(s.showVolume) + "%");
+            showIdleImage = s.showIdleImage == null ? "" : s.showIdleImage;
+            refreshIdleImageName();
             searchLimit.getValueFactory().setValue(s.searchLimit);
             fadeOutMs.getValueFactory().setValue(s.fadeOutMs);
             showStopFadeMs.getValueFactory().setValue(s.showStopFadeMs);
-            ytDlpPath.setText(s.ytDlpPath);
             cookiesBrowser.setText(s.cookiesFromBrowser);
             cookiesFile.setText(s.cookiesFile);
             downloadDir.setText(s.downloadDir);
@@ -623,12 +646,14 @@ public final class AdminView extends VBox {
         s.showMirrorFrameExact = showMirrorFrameExact.isSelected();
         s.autoAdvance = autoAdvance.isSelected();
         s.showVolume = (int) Math.round(showVolume.getValue());
+        s.showIdleImage = showIdleImage == null ? "" : showIdleImage.trim();
         s.previewVolume = current.previewVolume;
         s.maxHeight = qualityHeight(quality.getSelectionModel().getSelectedIndex());
         s.searchLimit = searchLimit.getValue();
         s.fadeOutMs = fadeOutMs.getValue();
         s.showStopFadeMs = showStopFadeMs.getValue();
-        s.ytDlpPath = ytDlpPath.getText() == null ? "" : ytDlpPath.getText().trim();
+        // O caminho do yt-dlp não é mais editado aqui (fica no painel de binários).
+        s.ytDlpPath = current.ytDlpPath;
         s.cookiesFromBrowser = cookiesBrowser.getText() == null ? "" : cookiesBrowser.getText().trim();
         s.cookiesFile = cookiesFile.getText() == null ? "" : cookiesFile.getText().trim();
         s.downloadDir = downloadDir.getText() == null ? "" : downloadDir.getText().trim();
@@ -656,17 +681,11 @@ public final class AdminView extends VBox {
         if (before.operatorScreen != updated.operatorScreen) {
             host.toast("O monitor da tela do operador será aplicado na próxima abertura do aplicativo.", ToastType.INFO);
         }
-        if (before.ytDlpPath == null ? updated.ytDlpPath != null : !before.ytDlpPath.equals(updated.ytDlpPath)) {
-            ctx.ytDlp.probe();
-            refreshStatus();
-            refreshBinaries();
-        }
     }
 
     public void onShown() {
         refreshScreens();
         refreshStatus();
-        checkYtDlpLatest();
         refreshBinaries();
         Thread.ofVirtual().name("palco-admin-refresh").start(() -> {
             ctx.ytDlp.probe();
@@ -677,119 +696,11 @@ public final class AdminView extends VBox {
         });
     }
 
-    /** Consulta no GitHub a última versão publicada do yt-dlp (em segundo plano). */
-    private void checkYtDlpLatest() {
-        if (updatingYtDlp) {
-            return;
-        }
-        ytDlpLatest.getStyleClass().removeAll("ok", "warn", "error");
-        ytDlpLatest.setText("Consultando a última versão publicada do yt-dlp...");
-        ytDlpCheck.setDisable(true);
-        Thread.ofVirtual().name("palco-ytdlp-latest").start(() -> {
-            try {
-                String latest = ytDlpUpdater.latestVersion().orElse(null);
-                Platform.runLater(() -> {
-                    ytDlpCheck.setDisable(false);
-                    showLatestYtDlp(latest);
-                });
-            } catch (Exception e) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
-                Platform.runLater(() -> {
-                    ytDlpCheck.setDisable(false);
-                    latestYtDlp = null;
-                    ytDlpUpdate.setDisable(true);
-                    setStatusStyle(ytDlpLatest, "warn");
-                    ytDlpLatest.setText("Não foi possível consultar o GitHub. Verifique a conexão com a internet e tente de novo.");
-                });
-            }
-        });
-    }
-
-    private void showLatestYtDlp(String latest) {
-        latestYtDlp = latest;
-        String current = ctx.ytDlp.version();
-        if (latest == null || latest.isBlank()) {
-            setStatusStyle(ytDlpLatest, "warn");
-            ytDlpLatest.setText("Não foi possível descobrir a última versão publicada do yt-dlp.");
-            ytDlpUpdate.setDisable(true);
-        } else if (current == null || current.isBlank()) {
-            setStatusStyle(ytDlpLatest, "warn");
-            ytDlpLatest.setText("Última versão publicada: v" + latest + " · yt-dlp não localizado neste computador.");
-            ytDlpUpdate.setDisable(false);
-        } else if (YtDlpUpdater.isNewer(latest, current)) {
-            setStatusStyle(ytDlpLatest, "warn");
-            ytDlpLatest.setText("Atualização disponível: v" + latest + " (em uso: v" + current + ")");
-            ytDlpUpdate.setDisable(false);
-        } else if (YtDlpUpdater.isNewer(current, latest)) {
-            setStatusStyle(ytDlpLatest, "ok");
-            ytDlpLatest.setText("Em uso: v" + current + " · última publicada no GitHub: v" + latest
-                    + " (a versão em uso já é mais recente).");
-            ytDlpUpdate.setDisable(true);
-        } else {
-            setStatusStyle(ytDlpLatest, "ok");
-            ytDlpLatest.setText("Você está com a última versão do yt-dlp (v" + current + ").");
-            ytDlpUpdate.setDisable(true);
-        }
-    }
-
-    private void setStatusStyle(Label label, String style) {
-        label.getStyleClass().removeAll("ok", "warn", "error");
-        label.getStyleClass().add(style);
-    }
-
-    /** Baixa e instala a última versão do yt-dlp, validando antes de substituir o binário atual. */
-    private void updateYtDlp() {
-        String version = latestYtDlp;
-        if (updatingYtDlp || version == null || version.isBlank()) {
-            return;
-        }
-        updatingYtDlp = true;
-        ytDlpCheck.setDisable(true);
-        ytDlpUpdate.setDisable(true);
-        setStatusStyle(ytDlpLatest, "warn");
-        ytDlpLatest.setText("Baixando yt-dlp v" + version + "...");
-        Thread.ofVirtual().name("palco-ytdlp-update").start(() -> {
-            try {
-                Path installed = ytDlpUpdater.install(version,
-                        message -> Platform.runLater(() -> ytDlpLatest.setText(message)));
-                ctx.ytDlp.probe();
-                Platform.runLater(() -> {
-                    updatingYtDlp = false;
-                    ytDlpCheck.setDisable(false);
-                    refreshStatus();
-                    setStatusStyle(ytDlpLatest, "ok");
-                    ytDlpLatest.setText("yt-dlp atualizado para v" + version + " · " + installed);
-                    ytDlpUpdate.setDisable(true);
-                    host.toast("yt-dlp atualizado para v" + version + ".", ToastType.SUCCESS);
-                });
-            } catch (Exception e) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
-                String reason = e.getMessage() == null ? e.toString() : e.getMessage();
-                Platform.runLater(() -> {
-                    updatingYtDlp = false;
-                    ytDlpCheck.setDisable(false);
-                    setStatusStyle(ytDlpLatest, "error");
-                    ytDlpLatest.setText("Falha ao atualizar o yt-dlp: " + reason);
-                    ytDlpUpdate.setDisable(latestYtDlp == null);
-                    host.toast("Não foi possível atualizar o yt-dlp.", ToastType.ERROR);
-                });
-            }
-        });
-    }
-
     private void refreshStatus() {
         if (!Platform.isFxApplicationThread()) {
             Platform.runLater(this::refreshStatus);
             return;
         }
-
-        ytDlpStatus.setText(ctx.ytDlp.description());
-        ytDlpStatus.getStyleClass().removeAll("ok", "warn", "error");
-        ytDlpStatus.getStyleClass().add(ctx.ytDlp.isAvailable() ? "ok" : "warn");
 
         if (ctx.playback.vlcAvailable()) {
             vlcStatus.setText("VLC conectado · player pronto para prévia e tela do show");

@@ -104,8 +104,16 @@ public final class MainWindow {
         });
         root.getChildren().add(modalLayer);
         root.addEventFilter(javafx.scene.input.KeyEvent.KEY_PRESSED, event -> {
-            if (event.getCode() == javafx.scene.input.KeyCode.ESCAPE && modalLayer.isVisible()) {
+            if (event.getCode() != javafx.scene.input.KeyCode.ESCAPE) {
+                return;
+            }
+            if (modalLayer.isVisible()) {
                 hideModal();
+                event.consume();
+            } else if ("player".equals(currentKey) && ctx.playback.showActiveProperty().get()) {
+                // Na aba "Ao vivo", ESC encerra o show — o mesmo que o botão
+                // "Encerrar show" (e o ESC na própria tela do show).
+                ctx.playback.showStop();
                 event.consume();
             }
         });

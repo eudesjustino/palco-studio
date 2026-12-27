@@ -49,4 +49,13 @@ public interface StreamResolver {
     /** Descarta o que estiver em cache para o vídeo (URLs expiradas, por exemplo). */
     default void invalidate(String videoId) {
     }
+
+    /**
+     * A detecção do runtime de JavaScript usado pelo yt-dlp já terminou?
+     * Quem chama o resolvedor em segundo plano (pré-carga da fila) pode esperar
+     * por isto para a primeira resolução já sair com o runtime.
+     */
+    default boolean jsRuntimeReady() {
+        return true;
+    }
 }

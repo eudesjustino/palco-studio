@@ -368,4 +368,9 @@ public final class YtDlpStreamResolver implements StreamResolver {
     public void invalidate(String videoId) {
         cache.keySet().removeIf(k -> k.startsWith(videoId + "@"));
     }
+
+    @Override
+    public boolean jsRuntimeReady() {
+        return ytDlp.jsRuntimeReady();
+    }
 }

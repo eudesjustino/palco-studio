@@ -1143,6 +1143,15 @@ final class RelayTrack implements AutoCloseable {
 
     @Override
     public void close() {
+        close(false);
+    }
+
+    /**
+     * Fecha a faixa. Com {@code keepFile}, o arquivo do buffer não é apagado:
+     * quem chamou fica com ele (o {@link BufferStore} guarda o buffer dos
+     * vídeos que continuam na Fila).
+     */
+    void close(boolean keepFile) {
         InputStream c;
         synchronized (lock) {
             if (closed) {
@@ -1164,9 +1173,30 @@ final class RelayTrack implements AutoCloseable {
             raf.close();
         } catch (IOException ignored) {
         }
-        try {
-            Files.deleteIfExists(file);
-        } catch (IOException ignored) {
+        if (!keepFile) {
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    /** Arquivo do buffer desta faixa (válido depois de {@link #close(boolean)} com keepFile). */
+    Path file() {
+        return file;
+    }
+
+    /** Ponto (byte) do arquivo upstream em que o arquivo local começa. */
+    long baseOffset() {
+        synchronized (lock) {
+            return base;
+        }
+    }
+
+    /** Quantos bytes há no arquivo local (a partir de {@link #baseOffset()}). */
+    long buffered() {
+        synchronized (lock) {
+            return watermark;
         }
     }
 }

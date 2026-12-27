@@ -77,7 +77,7 @@ public final class AppContext implements AutoCloseable {
         progress.update(0.27, "Preparando o player…");
         this.streamResolver = new YtDlpStreamResolver(ytDlp, downloadStore, settingsStore::settings);
         this.playback = new PlaybackService(streamResolver, playlist, downloadStore,
-                settingsStore, settingsStore::settings, paths.appHome());
+                settingsStore, settingsStore::settings, paths.appHome(), paths.tmpDir());
         progress.update(0.28, "Preparando as miniaturas…");
         this.thumbnails = new ThumbnailService(paths.thumbnailsDir());
         // Miniaturas não ficam para sempre: limpeza por idade/tamanho ao iniciar e a cada 6 h.

@@ -105,8 +105,15 @@ public final class PlaybackService {
     private static final long QUALITY_COOLDOWN_MS = 15_000;
     /** Quantas vezes a qualidade pode descer no mesmo vídeo (1080 → 720 → 480 → 360). */
     private static final int MAX_DOWNSHIFTS = 3;
+    /** Quantas vezes a qualidade pode subir no mesmo vídeo (rede sobrando). */
+    private static final int MAX_UPSHIFTS = 2;
     /** Buffer à frente (em segundos de vídeo) abaixo do qual a rede é considerada apertada. */
     private static final double QUALITY_LOW_BUFFER_S = 6.0;
+    /** Buffer à frente (s) e folga de banda exigidos para SUBIR a qualidade. */
+    private static final double QUALITY_GOOD_BUFFER_S = 15.0;
+    private static final double QUALITY_GOOD_SPEED_X = 2.0;
+    /** Intervalo mínimo entre dois registros de "rede validada" no log. */
+    private static final long NETWORK_LOG_INTERVAL_MS = 10_000;
 
     private final StreamResolver resolver;
     private final PlaylistService playlist;
@@ -114,7 +121,17 @@ public final class PlaybackService {
     private final SettingsStore settingsStore;
     private final Supplier<AppSettings> settings;
     private final Path appHome;
+    /** Pasta do relay local, da pré-carga e do buffer guardado dos itens da Fila. */
+    private final Path relayTmp;
+    /** Caminho da imagem de espera do show já aplicada (null = ainda não aplicada). */
+    private String idleImagePath;
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
+    /**
+     * Pré-carga da Fila: um item de cada vez (um só worker), para a banda não
+     * ser dividida entre vários downloads enquanto um vídeo toca.
+     */
+    private final ExecutorService queuePrefetchExecutor = Executors.newSingleThreadExecutor(
+            r -> Thread.ofVirtual().name("palco-fila-prefetch").unstarted(r));
 
     private final AtomicLong previewGen = new AtomicLong();
     private final AtomicLong showGen = new AtomicLong();
@@ -137,6 +154,10 @@ public final class PlaybackService {
     private final LongProperty showBuffered = new SimpleLongProperty(0);
     private final DoubleProperty showVolume = new SimpleDoubleProperty(80);
     private final BooleanProperty showMuted = new SimpleBooleanProperty(false);
+    /** Volume da prévia (o último escolhido pelo operador): cada prévia já começa com ele. */
+    private volatile int previewVolume = 60;
+    /** Evita gravar o arquivo de configurações a cada passo do controle deslizante. */
+    private final AtomicLong volumeSaveSeq = new AtomicLong();
     private final StringProperty showStatus = new SimpleStringProperty("Tela do show fechada");
     /**
      * Fade-out do fim do vídeo: escurecimento da imagem (0 = normal, 1 = preta)
@@ -245,15 +266,21 @@ public final class PlaybackService {
     private int showLoggedAttempt = -1;
 
     // ------------------------------------------------ qualidade adaptativa (Fase 2)
-    /** Altura máxima escolhida para o show/prévia (0 = a da Administração). Só desce. */
+    /** Altura escolhida para o show/prévia (0 = a da Administração). Desce com rede ruim, sobe com rede boa. */
     private int showQualityHeight;
     private int previewQualityHeight;
     private int showDownshifts;
     private int previewDownshifts;
+    private int showUpshifts;
+    private int previewUpshifts;
     private long showLastDownshiftAt;
     private long previewLastDownshiftAt;
     private int showLowSpeedTicks;
     private int previewLowSpeedTicks;
+    private int showGoodSpeedTicks;
+    private int previewGoodSpeedTicks;
+    /** Último registro de validação da rede no log (ms) — evita repetir a cada segundo. */
+    private long lastNetworkLogAt;
     /** Quando o vigia de qualidade atual foi armado (ms) — evita decidir no susto do início. */
     private long qualityWatchArmedAt;
     /** Posição (ms) em que a prévia deve continuar depois de uma troca de qualidade/formato. */
@@ -275,16 +302,133 @@ public final class PlaybackService {
     public PlaybackService(StreamResolver resolver, PlaylistService playlist,
                            DownloadStore downloadStore,
                            SettingsStore settingsStore, Supplier<AppSettings> settings, Path appHome) {
+        this(resolver, playlist, downloadStore, settingsStore, settings, appHome, appHome.resolve("tmp"));
+    }
+
+    /**
+     * @param relayTmp pasta do cache de reprodução (relay, pré-carga e buffer da
+     *                 Fila); na instalação fica em {@code <dados do usuário>/tmp}
+     */
+    public PlaybackService(StreamResolver resolver, PlaylistService playlist,
+                           DownloadStore downloadStore,
+                           SettingsStore settingsStore, Supplier<AppSettings> settings, Path appHome,
+                           Path relayTmp) {
         this.resolver = resolver;
         this.playlist = playlist;
         this.downloadStore = downloadStore;
         this.settingsStore = settingsStore;
         this.settings = settings;
         this.appHome = appHome;
+        this.relayTmp = relayTmp;
         AppSettings s = settings.get();
         this.showVolume.set(s.showVolume);
-        this.showMuted.set(false);
+        this.showMuted.set(s.showMuted);
+        this.previewVolume = s.previewVolume;
         FadeOut.setDefaultMillis(s.fadeOutMs);
+        watchQueueForPrefetch();
+    }
+
+    /**
+     * Todo vídeo que entra na Fila (à mão, pelo plugin ou restaurado ao abrir o
+     * app) tem os primeiros megabytes pré-carregados em segundo plano. Quando o
+     * operador abre a prévia ou toca no show, o relay adota esses bytes e o
+     * vídeo abre quase na hora.
+     */
+    private void watchQueueForPrefetch() {
+        playlist.items().addListener((javafx.collections.ListChangeListener<Video>) change -> {
+            while (change.next()) {
+                if (change.wasAdded()) {
+                    for (Video video : change.getAddedSubList()) {
+                        prefetchQueuedItem(video);
+                    }
+                }
+                if (change.wasRemoved()) {
+                    for (Video video : change.getRemoved()) {
+                        forgetQueuedBuffer(video);
+                    }
+                }
+            }
+        });
+        // A Fila restaurada na abertura já estava na lista quando este serviço nasceu.
+        for (Video video : new ArrayList<>(playlist.items())) {
+            prefetchQueuedItem(video);
+        }
+    }
+
+    /**
+     * O vídeo saiu da Fila: o buffer guardado dele (o cache de reprodução, não
+     * o download) e a pré-carga são apagados.
+     */
+    private void forgetQueuedBuffer(Video video) {
+        if (video == null || video.id == null || video.id.isBlank()) {
+            return;
+        }
+        MediaRelay relay = mediaRelay;
+        if (relay == null) {
+            return;
+        }
+        try {
+            relay.buffers().removeVideo(video.id);
+            relay.prefetch().removeVideo(video.id);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /**
+     * Enfileira a pré-carga de um item da Fila (ignora arquivos locais e vídeos
+     * já baixados, que não precisam de rede). O trabalho roda num único worker,
+     * um item depois do outro, para não disputar a banda com o vídeo que toca.
+     */
+    private void prefetchQueuedItem(Video video) {
+        if (video == null || video.id == null || video.id.isBlank() || video.isLocalFile()) {
+            return;
+        }
+        if (downloadStore.find(video.id).isPresent()) {
+            return;
+        }
+        try {
+            queuePrefetchExecutor.submit(() -> prefetchQueuedItemNow(video));
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // app fechando
+        }
+    }
+
+    private void prefetchQueuedItemNow(Video video) {
+        // O primeiro item do app pode chegar antes de a detecção do runtime de
+        // JavaScript terminar: espera um pouco para o yt-dlp já sair com ele.
+        long deadline = System.currentTimeMillis() + 8_000;
+        while (!resolver.jsRuntimeReady() && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+        }
+        if (!playlist.contains(video.id)) {
+            return; // saiu da fila enquanto esperava
+        }
+        try {
+            ResolvedStream stream = resolver.resolveQuality(video, initialQualityHeight(), () -> false);
+            if (stream == null || stream.local() || stream.cacheKey() == null) {
+                return;
+            }
+            // Espera até 30 s por item: se a rede estiver lenta, o download
+            // continua em segundo plano e o próximo item da Fila já começa.
+            boolean done = relay().prefetch().startAndWait(stream.cacheKey(), stream,
+                    PrefetchCache.DEFAULT_BYTES, 30_000);
+            Diag.log("play", "Fila: pré-carga de " + video.id + (done ? " pronta" : " em andamento")
+                    + " (" + profileLabel(stream, null) + ")");
+        } catch (RuntimeException e) {
+            Diag.log("play", "Fila: pré-carga de " + video.id + " não iniciou (" + messageOf(e) + ")");
+        }
+    }
+
+    /** ESC na tela do show: encerra o show como o botão "Encerrar show". */
+    private void onShowEscape() {
+        if (showActive.get()) {
+            showStop();
+        }
     }
 
     public void setOnError(Consumer<String> onError) {
@@ -312,6 +456,10 @@ public final class PlaybackService {
         // Fade-out do fim do vídeo: o telão escurece junto com o som.
         if (showWindow != null) {
             showWindow.fadeOpacityProperty().bind(showFade);
+            // ESC na tela do show faz o mesmo que o botão "Encerrar show".
+            showWindow.setOnEscape(this::onShowEscape);
+            // Imagem de espera (Administração → Tela do show) já na abertura do app.
+            applyShowIdleImage(settings.get());
         }
         // Modo quadro a quadro: a mesma imagem (o mesmo quadro) vai para a tela
         // do show e para a aba "Ao vivo". O listener roda na thread da interface.
@@ -755,7 +903,9 @@ public final class PlaybackService {
     private synchronized MediaRelay relay() {
         if (mediaRelay == null) {
             try {
-                mediaRelay = new MediaRelay(appHome.resolve("tmp"));
+                // O relay guarda o buffer (cache de reprodução) dos vídeos que
+                // continuam na Fila: tocar o mesmo vídeo de novo não baixa tudo.
+                mediaRelay = new MediaRelay(relayTmp, id -> playlist.contains(id));
                 Diag.log("play", "Relay local iniciado em 127.0.0.1:" + mediaRelay.port());
             } catch (IOException e) {
                 throw new IllegalStateException("Não foi possível abrir o buffer local de vídeo: " + e.getMessage(), e);
@@ -893,13 +1043,17 @@ public final class PlaybackService {
         previewResumeMillis = 0;
         previewStartPos = 0;
         previewDownshifts = 0;
+        previewUpshifts = 0;
         previewLowSpeedTicks = 0;
+        previewGoodSpeedTicks = 0;
         previewFrames.clear();
         if (previewImageView != null) {
             previewImageView.setImage(null);
         }
         previewStatus.set("Preparando vídeo...");
         Diag.log("play", "Prévia: " + video.id + " — " + video.displayTitle());
+        Diag.log("play", "Prévia " + video.id + ": qualidade inicial " + previewQualityHeight
+                + "p (máximo da Administração " + settings.get().maxHeight + "p; " + networkSummary() + ")");
         resetPreviewSession();
         resolveAndPlayPreview(video, gen, 0);
     }
@@ -1073,8 +1227,11 @@ public final class PlaybackService {
         Diag.log("play", "Prévia " + video.id + ": tentativa " + attempt + " (" + profileLabel(stream, relay) + ")");
         PlayerSession session = previewSession;
         long resumeAt = previewResumeMillis;
-        boolean ok = session.play(source, settings.get().previewVolume);
-        Diag.log("play", "Prévia " + video.id + ": VLC " + (ok ? "aceitou o stream" : "recusou o stream"));
+        // O volume é o último escolhido pelo operador (o controle deslizante da
+        // prévia), não o valor antigo que ficou no arquivo de configurações.
+        boolean ok = session.play(source, previewVolume);
+        Diag.log("play", "Prévia " + video.id + ": VLC " + (ok ? "aceitou o stream" : "recusou o stream")
+                + " (volume " + previewVolume + "%)");
         if (!ok) {
             handlePreviewFailure();
         } else {
@@ -1218,8 +1375,11 @@ public final class PlaybackService {
      * Vigia da qualidade adaptativa: a cada segundo mede a velocidade real do
      * download e o buffer à frente, na prévia e no show. Se a rede não entrega
      * o suficiente para o tempo real do vídeo em duas medições seguidas, o vídeo
-     * continua do mesmo ponto numa qualidade menor (1080p → 720p → 480p → 360p).
-     * Só desce, com espera entre quedas: subir no meio reiniciaria o stream à toa.
+     * continua do mesmo ponto numa qualidade menor (1080p → 720p → 480p → 360p);
+     * se a rede sobra (o dobro do necessário e buffer à frente de 15 s) em três
+     * medições seguidas, sobe um degrau até o máximo da Administração. As duas
+     * direções respeitam a espera de 15 s e têm limite por vídeo, e cada
+     * validação/mudança vai para o palco.log.
      */
     private void armQualityWatch(long gen, int attempt, PlayerSession session) {
         boolean show = showSession == session;
@@ -1255,10 +1415,17 @@ public final class PlaybackService {
     }
 
     /**
-     * Decide se a qualidade atual está apertada para a rede medida. Precisa de
-     * dois avisos seguidos (2 s), de o vídeo já ter andado 3 s e de respeitar a
-     * espera entre quedas; nunca desce abaixo de 360p nem mais de 3 vezes no
-     * mesmo vídeo.
+     * Valida a rede a cada segundo e ajusta a qualidade nos dois sentidos:
+     * <ul>
+     *   <li>rede apertada (entrega menos que o tempo real e o buffer à frente
+     *       está curto) em dois avisos seguidos → desce um degrau
+     *       (1080 → 720 → 480 → 360), no máximo 3 vezes por vídeo;</li>
+     *   <li>rede sobrando (entrega o dobro do necessário e o buffer à frente
+     *       passa de 15 s) em três avisos seguidos → sobe um degrau, até o
+     *       máximo da Administração, no máximo 2 vezes por vídeo.</li>
+     * </ul>
+     * A validação (velocidade, necessidade, folga e buffer à frente) vai para o
+     * palco.log a cada 10 s, e cada mudança de qualidade registra o motivo.
      */
     private void evaluateQuality(boolean show, Video video, RelaySession relay, long posMs, long lengthMs) {
         long total = relay.totalBytes();
@@ -1267,56 +1434,148 @@ public final class PlaybackService {
             return;
         }
         double need = total / (lengthMs / 1000.0); // bytes/s necessários para tocar em tempo real
-        double aheadSec = relay.videoAheadBytes() / need;
+        // Buffer à frente em segundos de vídeo: o maior entre o que já foi
+        // baixado menos o que o VLC leu e o que já foi baixado menos a posição
+        // de reprodução. O segundo é mais fiel quando o VLC adianta leitura
+        // (arquivo local rápido, cache do player) e o primeiro quando o player
+        // está com o buffer cheio.
+        double downloadedSec = (relay.downloadedBytes() / (double) total) * (lengthMs / 1000.0);
+        double aheadSec = Math.max(relay.videoAheadBytes() / need,
+                Math.max(0, downloadedSec - posMs / 1000.0));
+        double margin = speed / need; // quantas vezes a rede entrega o necessário
         // Guarda a velocidade medida para a escolha inicial do próximo vídeo.
         lastMeasuredBps = lastMeasuredBps <= 0 ? speed : lastMeasuredBps * 0.6 + speed * 0.4;
         int current = show ? showQualityHeight : previewQualityHeight;
-        int eff = current > 0 ? current : settings.get().maxHeight;
-        int downshifts = show ? showDownshifts : previewDownshifts;
-        long lastAt = show ? showLastDownshiftAt : previewLastDownshiftAt;
-        if (eff <= 360 || downshifts >= MAX_DOWNSHIFTS) {
-            return;
+        int maxHeight = settings.get().maxHeight;
+        int eff = current > 0 ? current : maxHeight;
+        long now = System.currentTimeMillis();
+        boolean settled = now - qualityWatchArmedAt >= 3_500;
+        boolean tight = margin < 1.15 && aheadSec < QUALITY_LOW_BUFFER_S;
+        boolean roomy = margin >= QUALITY_GOOD_SPEED_X && aheadSec >= QUALITY_GOOD_BUFFER_S;
+
+        // Validação da rede no log (a cada 10 s), com o veredito do momento.
+        if (settled && now - lastNetworkLogAt >= NETWORK_LOG_INTERVAL_MS) {
+            lastNetworkLogAt = now;
+            String verdict = tight ? "rede apertada" : roomy ? "rede boa" : "rede adequada";
+            Diag.log("play", (show ? "Show " : "Prévia ") + video.id + ": rede validada — "
+                    + kbPerSec(speed) + ", precisa de " + kbPerSec(need) + " (" + String.format(Locale.ROOT, "%.1fx", margin)
+                    + "), buffer à frente " + String.format(Locale.ROOT, "%.1f", aheadSec) + " s, qualidade "
+                    + eff + "p — " + verdict);
         }
-        boolean tight = speed < need * 1.15 && aheadSec < QUALITY_LOW_BUFFER_S;
+
+        // Avisos seguidos: rede apertada (descer) e rede sobrando (subir).
+        int downshifts = show ? showDownshifts : previewDownshifts;
+        int upshifts = show ? showUpshifts : previewUpshifts;
+        long lastAt = show ? showLastDownshiftAt : previewLastDownshiftAt;
         int prev = show ? showLowSpeedTicks : previewLowSpeedTicks;
-        int ticks = tight ? prev + 1 : 0;
+        int ticks = tight && eff > 360 && downshifts < MAX_DOWNSHIFTS ? prev + 1 : 0;
         if (show) {
             showLowSpeedTicks = ticks;
         } else {
             previewLowSpeedTicks = ticks;
         }
-        // Dois avisos seguidos (2 s), vídeo já andando e pelo menos 3,5 s de
-        // medição: a rajada dos primeiros instantes não pode disparar uma queda.
-        // (Não exige posição >= 3 s: num vídeo que trava por falta de banda a
-        // posição quase não anda e a queda nunca viria.)
-        if (!tight || ticks < 2 || posMs < 500
-                || System.currentTimeMillis() - qualityWatchArmedAt < 3_500) {
-            return;
-        }
-        long now = System.currentTimeMillis();
-        if (now - lastAt < QUALITY_COOLDOWN_MS) {
-            return;
-        }
-        int next = nextLowerHeight(eff);
-        if (next <= 0) {
-            return;
-        }
-        String why = String.format(Locale.ROOT, "rede a %.0f KB/s (precisa de %.0f KB/s), buffer à frente de %.1f s",
-                speed / 1024, need / 1024, aheadSec);
+        int higher = nextHigherHeight(eff, maxHeight);
+        int prevGood = show ? showGoodSpeedTicks : previewGoodSpeedTicks;
+        int goodTicks = roomy && higher > 0 && upshifts < MAX_UPSHIFTS ? prevGood + 1 : 0;
         if (show) {
-            downshiftShow(video, next, posMs, why, now);
+            showGoodSpeedTicks = goodTicks;
         } else {
-            downshiftPreview(video, next, posMs, why, now);
+            previewGoodSpeedTicks = goodTicks;
         }
+        int target = qualityTarget(margin, aheadSec, eff, maxHeight, settled, posMs, lengthMs,
+                ticks, goodTicks, downshifts, upshifts, now - lastAt);
+        if (target <= 0 || target == eff) {
+            return;
+        }
+        if (target < eff) {
+            String why = String.format(Locale.ROOT, "rede a %s (precisa de %s), buffer à frente de %.1f s",
+                    kbPerSec(speed), kbPerSec(need), aheadSec);
+            if (show) {
+                downshiftShow(video, target, posMs, why, now);
+            } else {
+                downshiftPreview(video, target, posMs, why, now);
+            }
+        } else {
+            String why = String.format(Locale.ROOT,
+                    "rede boa a %s (precisa de %s, %.1fx de folga), buffer à frente de %.1f s",
+                    kbPerSec(speed), kbPerSec(need), margin, aheadSec);
+            if (show) {
+                upshiftShow(video, target, posMs, why, now);
+            } else {
+                upshiftPreview(video, target, posMs, why, now);
+            }
+        }
+    }
+
+    /**
+     * Decisão da qualidade adaptativa: devolve a altura para onde trocar, ou 0
+     * para manter a atual. Função pura para poder ser testada sem players.
+     *
+     * <p>Descer: rede entregando menos de 1,15x o necessário e buffer à frente
+     * curto em 2 avisos seguidos (2 s), vídeo já andando, até 3 quedas por vídeo
+     * e nunca abaixo de 360p. Subir: rede entregando 2x o necessário e buffer à
+     * frente de 15 s em 3 avisos seguidos (3 s), posição >= 5 s, mais de 20 s
+     * por tocar, até 2 subidas por vídeo e nunca acima do máximo configurado.
+     * As duas direções exigem 3,5 s de medição e 15 s desde a última troca.</p>
+     */
+    static int qualityTarget(double margin, double aheadSec, int eff, int maxHeight, boolean settled,
+                             long posMs, long lengthMs, int lowTicks, int goodTicks,
+                             int downshifts, int upshifts, long sinceLastChangeMs) {
+        if (!settled || sinceLastChangeMs < QUALITY_COOLDOWN_MS || eff <= 0) {
+            return 0;
+        }
+        boolean tight = margin < 1.15 && aheadSec < QUALITY_LOW_BUFFER_S;
+        boolean roomy = margin >= QUALITY_GOOD_SPEED_X && aheadSec >= QUALITY_GOOD_BUFFER_S;
+        if (tight && lowTicks >= 2 && posMs >= 500 && downshifts < MAX_DOWNSHIFTS) {
+            int lower = nextLowerHeight(eff);
+            if (lower > 0) {
+                return lower;
+            }
+        }
+        if (roomy && goodTicks >= 3 && posMs >= 5_000 && lengthMs - posMs > 20_000
+                && upshifts < MAX_UPSHIFTS) {
+            return nextHigherHeight(eff, maxHeight);
+        }
+        return 0;
+    }
+
+    private static String kbPerSec(double bytesPerSec) {
+        if (bytesPerSec >= 1024 * 1024) {
+            return String.format(Locale.ROOT, "%.1f MB/s", bytesPerSec / (1024.0 * 1024.0));
+        }
+        return String.format(Locale.ROOT, "%.0f KB/s", bytesPerSec / 1024.0);
+    }
+
+    /** Resumo da última velocidade medida, para o log da escolha inicial. */
+    private String networkSummary() {
+        double bps = lastMeasuredBps;
+        if (bps <= 0) {
+            return "sem medição de rede ainda";
+        }
+        return "rede medida antes: " + kbPerSec(bps);
     }
 
     /** Desce a qualidade do show mantendo a posição atual (o vídeo continua do mesmo ponto). */
     private void downshiftShow(Video video, int height, long posMs, String why, long now) {
-        Diag.log("play", "Show " + video.id + ": qualidade adaptativa — " + why + "; descendo para " + height
-                + "p e retomando de " + posMs + " ms");
-        showDownshifts++;
+        changeShowQuality(video, height, posMs, why, now, false);
+    }
+
+    /** Sobe a qualidade do show quando a rede está sobrando, mantendo a posição atual. */
+    private void upshiftShow(Video video, int height, long posMs, String why, long now) {
+        changeShowQuality(video, height, posMs, why, now, true);
+    }
+
+    private void changeShowQuality(Video video, int height, long posMs, String why, long now, boolean up) {
+        Diag.log("play", "Show " + video.id + ": qualidade adaptativa — " + why + "; "
+                + (up ? "subindo" : "descendo") + " para " + height + "p e retomando de " + posMs + " ms");
+        if (up) {
+            showUpshifts++;
+        } else {
+            showDownshifts++;
+        }
         showLastDownshiftAt = now;
         showLowSpeedTicks = 0;
+        showGoodSpeedTicks = 0;
         showQualityHeight = height;
         showStartMillis = posMs;
         showSeekStart = false;
@@ -1333,18 +1592,32 @@ public final class PlaybackService {
         showBuffered.set(0);
         showTotalBytes = 0;
         showBuffer.reset();
-        showStatus.set("Ajustando a qualidade ao vivo (" + height + "p)...");
+        showStatus.set((up ? "Melhorando a qualidade (" : "Ajustando a qualidade ao vivo (") + height + "p)...");
         resetShowSessions();
         resolveShow(video, gen, 0);
     }
 
     /** Desce a qualidade da prévia mantendo a posição atual. */
     private void downshiftPreview(Video video, int height, long posMs, String why, long now) {
-        Diag.log("play", "Prévia " + video.id + ": qualidade adaptativa — " + why + "; descendo para " + height
-                + "p e retomando de " + posMs + " ms");
-        previewDownshifts++;
+        changePreviewQuality(video, height, posMs, why, now, false);
+    }
+
+    /** Sobe a qualidade da prévia quando a rede está sobrando, mantendo a posição atual. */
+    private void upshiftPreview(Video video, int height, long posMs, String why, long now) {
+        changePreviewQuality(video, height, posMs, why, now, true);
+    }
+
+    private void changePreviewQuality(Video video, int height, long posMs, String why, long now, boolean up) {
+        Diag.log("play", "Prévia " + video.id + ": qualidade adaptativa — " + why + "; "
+                + (up ? "subindo" : "descendo") + " para " + height + "p e retomando de " + posMs + " ms");
+        if (up) {
+            previewUpshifts++;
+        } else {
+            previewDownshifts++;
+        }
         previewLastDownshiftAt = now;
         previewLowSpeedTicks = 0;
+        previewGoodSpeedTicks = 0;
         previewQualityHeight = height;
         previewResumeMillis = posMs;
         resolver.invalidate(video.id);
@@ -1352,7 +1625,7 @@ public final class PlaybackService {
         stopPreviewDeadline();
         previewLoading.set(true);
         previewPlaying.set(false);
-        previewStatus.set("Ajustando a qualidade (" + height + "p)...");
+        previewStatus.set((up ? "Melhorando a qualidade (" : "Ajustando a qualidade (") + height + "p)...");
         previewTime.set(posMs);
         previewLength.set(0);
         previewBuffered.set(0);
@@ -1395,6 +1668,25 @@ public final class PlaybackService {
         }
         if (height > 360) {
             return 360;
+        }
+        return 0;
+    }
+
+    /**
+     * Próximo degrau acima (360 → 480 → 720 → 1080 → 1440 → 2160), limitado ao
+     * máximo configurado na Administração; 0 quando já está no máximo (ou acima
+     * dele).
+     */
+    static int nextHigherHeight(int height, int maxHeight) {
+        if (height <= 0) {
+            return 0;
+        }
+        int cap = maxHeight > 0 ? maxHeight : 2160;
+        for (int h : new int[]{360, 480, 720, 1080, 1440, 2160}) {
+            if (h > height) {
+                int next = Math.min(h, cap);
+                return next > height ? next : 0;
+            }
         }
         return 0;
     }
@@ -1600,9 +1892,21 @@ public final class PlaybackService {
     }
 
     public void setPreviewVolume(int volume) {
+        int novo = Math.max(0, Math.min(100, volume));
+        boolean mudou = novo != previewVolume;
+        previewVolume = novo;
         if (previewSession != null) {
-            previewSession.setVolume(volume);
+            previewSession.setVolume(previewVolume);
         }
+        if (mudou) {
+            Diag.log("play", "Volume da prévia: " + previewVolume + "%");
+        }
+        persistVolumesSoon();
+    }
+
+    /** Volume atual da prévia (o próximo vídeo da prévia já começa com ele). */
+    public int previewVolume() {
+        return previewVolume;
     }
 
     private void handlePreviewError(String message) {
@@ -1709,7 +2013,9 @@ public final class PlaybackService {
         showSeekStart = false;
         showQualityHeight = initialQualityHeight();
         showDownshifts = 0;
+        showUpshifts = 0;
         showLowSpeedTicks = 0;
+        showGoodSpeedTicks = 0;
         showLocalRetries = 0;
         showFailureAttempt = -1;
         // Pedido novo: nada do show anterior (local ou online) pode sobrar aqui —
@@ -1720,6 +2026,8 @@ public final class PlaybackService {
         showStream = null;
         showFade.set(0);
         Diag.log("play", "Show: " + video.id + " — " + video.displayTitle());
+        Diag.log("play", "Show " + video.id + ": qualidade inicial " + showQualityHeight
+                + "p (máximo da Administração " + settings.get().maxHeight + "p; " + networkSummary() + ")");
         showVideo.set(video);
         showActive.set(true);
         showLoading.set(true);
@@ -1882,8 +2190,11 @@ public final class PlaybackService {
             PlayerSession session = showSession;
             showFade.set(0);
             boolean ok = session.play(source, volume, showStartMillis, showSeekStart);
+            // O mudo é o que o operador deixou na aba "Ao vivo" (e fica salvo).
+            session.setMute(showMuted.get());
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": VLC "
-                    + (ok ? "aceitou o stream" : "recusou o stream"));
+                    + (ok ? "aceitou o stream" : "recusou o stream")
+                    + " (volume " + volume + "%" + (showMuted.get() ? ", mudo" : "") + ")");
             if (!ok) {
                 handleShowFailure("Não foi possível iniciar a reprodução na tela do show.");
                 return;
@@ -2355,10 +2666,15 @@ public final class PlaybackService {
 
     public void showSetVolume(double volume) {
         double clamped = Math.max(0, Math.min(100, volume));
+        boolean mudou = Math.abs(clamped - showVolume.get()) >= 0.5;
         showVolume.set(clamped);
         if (showSession != null) {
             showSession.setVolume((int) Math.round(clamped));
         }
+        if (mudou) {
+            Diag.log("play", "Volume do show: " + Math.round(clamped) + "%");
+        }
+        persistVolumesSoon();
     }
 
     public void showToggleMute() {
@@ -2367,6 +2683,56 @@ public final class PlaybackService {
         if (showSession != null) {
             showSession.setMute(muted);
         }
+        Diag.log("play", "Show: " + (muted ? "mudo ligado" : "mudo desligado")
+                + " (volume " + Math.round(showVolume.get()) + "%)");
+        persistVolumesSoon();
+    }
+
+    /**
+     * Guarda o volume/mudo do show e o volume da prévia no arquivo de
+     * configurações, com um pequeno atraso: arrastar o controle deslizante
+     * dispara dezenas de eventos e só o último valor interessa. Assim o próximo
+     * vídeo (e a próxima abertura do app) já começam com o som que o operador
+     * deixou.
+     */
+    private void persistVolumesSoon() {
+        long seq = volumeSaveSeq.incrementAndGet();
+        Thread.ofVirtual().name("palco-salvar-volume").start(() -> {
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (volumeSaveSeq.get() != seq) {
+                return;
+            }
+            persistVolumesNow();
+        });
+    }
+
+    /** Grava agora o volume/mudo do show e o volume da prévia (se mudaram). */
+    public synchronized void persistVolumesNow() {
+        AppSettings current = settings.get();
+        if (current == null || settingsStore == null) {
+            return;
+        }
+        int show = (int) Math.round(showVolume.get());
+        boolean muted = showMuted.get();
+        int preview = previewVolume;
+        if (current.showVolume == show && current.showMuted == muted && current.previewVolume == preview) {
+            return;
+        }
+        AppSettings updated = current.copy();
+        updated.showVolume = show;
+        updated.showMuted = muted;
+        updated.previewVolume = preview;
+        updated.validate();
+        settingsStore.replace(updated);
+    }
+
+    public boolean showMuted() {
+        return showMuted.get();
     }
 
     public void applySettings() {
@@ -2376,9 +2742,12 @@ public final class PlaybackService {
             showWindow.setAlwaysOnTop(s.showAlwaysOnTop);
             showWindow.setSameScreenAsOperator(s.operatorScreen == s.showScreen);
             showWindow.setHideCursor(s.showHideCursor);
+            applyShowIdleImage(s);
         }
         if (!showActive.get()) {
             showVolume.set(s.showVolume);
+            showMuted.set(s.showMuted);
+            previewVolume = s.previewVolume;
             // Com o show parado, a próxima reprodução já segue a opção escolhida.
             boolean wanted = s.showMirrorFrameExact && !frameFallback;
             if (wanted != frameMode) {
@@ -2387,6 +2756,28 @@ public final class PlaybackService {
                 // próximo show já nascer no modo escolhido.
                 releaseShowSessions();
             }
+        }
+    }
+
+    /**
+     * Imagem de espera da tela do show (Administração → Tela do show): aparece
+     * no telão enquanto o vídeo carrega. Vazio = tela preta (padrão). O arquivo
+     * só é lido de novo quando o caminho muda.
+     */
+    private void applyShowIdleImage(AppSettings s) {
+        if (showWindow == null) {
+            return;
+        }
+        String path = s.showIdleImage == null ? "" : s.showIdleImage.trim();
+        if (path.equals(idleImagePath)) {
+            return;
+        }
+        idleImagePath = path;
+        showWindow.setIdleImage(ShowIdleImage.load(path));
+        if (path.isEmpty()) {
+            Diag.log("play", "Imagem de espera do show: tela preta (padrão)");
+        } else if (ShowIdleImage.fileOf(path) != null) {
+            Diag.log("play", "Imagem de espera do show: " + path);
         }
     }
 
@@ -2518,6 +2909,8 @@ public final class PlaybackService {
     }
 
     public void shutdown() {
+        queuePrefetchExecutor.shutdownNow();
+        persistVolumesNow();
         previewGen.incrementAndGet();
         showGen.incrementAndGet();
         stopPreviewWatch();

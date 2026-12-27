@@ -5,6 +5,7 @@ import javafx.application.Platform;
 import javafx.geometry.Rectangle2D;
 import javafx.scene.Cursor;
 import javafx.scene.Scene;
+import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyCombination;
@@ -27,6 +28,12 @@ import java.util.List;
 public final class ShowWindow {
     private final Stage stage;
     private final ImageView imageView;
+    /**
+     * Imagem de espera (Administração): fica atrás do vídeo e só aparece
+     * enquanto o vídeo ainda não tem quadro. Sem imagem, a tela é preta.
+     */
+    private final ImageView idleView = new ImageView();
+    private Image idleImage;
     /** Camada preta por cima do vídeo: é ela que escurece a imagem no fade-out do fim. */
     private final Rectangle fadeOverlay = new Rectangle();
     private final Scene scene;
@@ -39,20 +46,35 @@ public final class ShowWindow {
     private boolean sameScreenAsOperator;
     /** O telão está sendo encerrado pelo operador (não é o ESC que o tirou da tela cheia). */
     private boolean closing;
+    /**
+     * Ação do ESC na tela do show (o PlaybackService liga em "Encerrar show").
+     * Sem ação ligada, o ESC continua só sendo consumido.
+     */
+    private volatile Runnable onEscape;
 
     public ShowWindow() {
         this.imageView = new ImageView();
         this.imageView.setPreserveRatio(true);
         this.imageView.setSmooth(true);
+        this.idleView.setPreserveRatio(true);
+        this.idleView.setSmooth(true);
+        this.idleView.setMouseTransparent(true);
+        this.idleView.setVisible(false);
         fadeOverlay.setFill(Color.BLACK);
         fadeOverlay.setOpacity(0);
         fadeOverlay.setMouseTransparent(true);
         fadeOverlay.setManaged(false);
-        StackPane root = new StackPane(imageView, fadeOverlay);
+        StackPane root = new StackPane(idleView, imageView, fadeOverlay);
         root.setStyle("-fx-background-color: #000000;");
         this.scene = new Scene(root, 1280, 720, Color.BLACK);
         this.imageView.fitWidthProperty().bind(scene.widthProperty());
         this.imageView.fitHeightProperty().bind(scene.heightProperty());
+        this.idleView.fitWidthProperty().bind(scene.widthProperty());
+        this.idleView.fitHeightProperty().bind(scene.heightProperty());
+        // A imagem de espera sai sozinha quando o primeiro quadro do vídeo chega
+        // e volta quando a tela é limpa para o próximo vídeo carregar.
+        this.imageView.imageProperty().addListener((obs, old, image) ->
+                idleView.setVisible(image == null && idleImage != null));
         fadeOverlay.widthProperty().bind(scene.widthProperty());
         fadeOverlay.heightProperty().bind(scene.heightProperty());
 
@@ -75,10 +97,15 @@ public final class ShowWindow {
         // O telão não tem teclado: ESC não encerra o show nem sai da tela cheia.
         // As teclas são consumidas aqui para não chegarem ao tratamento de tela
         // cheia do sistema; se por algum outro motivo o Windows tirar a tela
-        // cheia, ela é reafirmada na hora.
+        // cheia, ela é reafirmada na hora. Com o show no ar, o ESC encerra o
+        // show (a mesma ação do botão "Encerrar show").
         this.scene.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
             if (event.getCode() == KeyCode.ESCAPE) {
                 event.consume();
+                Runnable action = onEscape;
+                if (action != null) {
+                    action.run();
+                }
             }
         });
         this.scene.addEventFilter(KeyEvent.KEY_RELEASED, event -> {
@@ -99,6 +126,21 @@ public final class ShowWindow {
 
     public ImageView imageView() {
         return imageView;
+    }
+
+    /**
+     * Define a imagem de espera da tela do show ({@code null} = tela preta,
+     * padrão). Ela aparece enquanto o vídeo não tem quadro.
+     */
+    public void setIdleImage(Image image) {
+        this.idleImage = image;
+        this.idleView.setImage(image);
+        this.idleView.setVisible(image != null && imageView.getImage() == null);
+    }
+
+    /** Liga o ESC da tela do show à ação de encerrar o show (null desliga). */
+    public void setOnEscape(Runnable action) {
+        this.onEscape = action;
     }
 
     /**

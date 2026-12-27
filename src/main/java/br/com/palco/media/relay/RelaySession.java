@@ -21,14 +21,24 @@ public final class RelaySession implements AutoCloseable {
     private final String audioUrl;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Runnable onClose;
+    /** Chave do stream (vídeo@altura) e onde guardar o buffer ao fechar; null = não guarda. */
+    private final String cacheKey;
+    private final BufferStore buffers;
 
     RelaySession(String id, String videoUrl, RelayTrack video, String audioUrl, RelayTrack audio, Runnable onClose) {
+        this(id, videoUrl, video, audioUrl, audio, onClose, null, null);
+    }
+
+    RelaySession(String id, String videoUrl, RelayTrack video, String audioUrl, RelayTrack audio, Runnable onClose,
+                 String cacheKey, BufferStore buffers) {
         this.id = id;
         this.video = video;
         this.audio = audio;
         this.videoUrl = videoUrl;
         this.audioUrl = audioUrl;
         this.onClose = onClose;
+        this.cacheKey = cacheKey;
+        this.buffers = buffers;
     }
 
     RelayTrack videoTrack() {
@@ -148,15 +158,42 @@ public final class RelaySession implements AutoCloseable {
             return;
         }
         try {
-            video.close();
+            preserve(video, "v");
         } finally {
             if (audio != null) {
                 try {
-                    audio.close();
+                    preserve(audio, "a");
                 } catch (RuntimeException ignored) {
                 }
             }
             onClose.run();
+        }
+    }
+
+    /**
+     * Fecha a faixa e, se ela for um prefixo do vídeo desde o byte 0 (o caso
+     * normal: tocou do início), entrega o arquivo ao {@link BufferStore} em vez
+     * de apagá-lo — o vídeo que continua na Fila toca de novo sem baixar tudo.
+     * Depois de um seek para fora do trecho baixado o arquivo começa no meio,
+     * então não serve de prefixo e é descartado como antes.
+     */
+    private void preserve(RelayTrack track, String kind) {
+        boolean keep = buffers != null && cacheKey != null
+                && track.baseOffset() == 0 && track.buffered() > 0 && track.error() == null;
+        if (!keep) {
+            track.close();
+            return;
+        }
+        track.close(true);
+        boolean stored = buffers.put(cacheKey, kind, track.file(), track.total());
+        if (stored) {
+            br.com.palco.core.Diag.log("relay", "buffer guardado de " + cacheKey + " (" + kind + "): "
+                    + (track.buffered() / 1024) + " KB");
+        } else {
+            try {
+                java.nio.file.Files.deleteIfExists(track.file());
+            } catch (java.io.IOException ignored) {
+            }
         }
     }
 

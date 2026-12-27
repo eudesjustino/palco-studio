@@ -176,6 +176,9 @@ public final class YtDlp {
             if (!options.isEmpty()) {
                 Diag.log("ytdlp", "Runtime de JavaScript para o YouTube: "
                         + String.join(" ", options).replace("--js-runtimes ", "").trim());
+            } else {
+                Diag.log("ytdlp", "Nenhum runtime de JavaScript disponível para o YouTube: "
+                        + "o yt-dlp vai rodar sem --js-runtimes (alguns vídeos podem ficar sem formatos)");
             }
             jsRuntimes = List.copyOf(options);
         });
@@ -185,6 +188,50 @@ public final class YtDlp {
     private volatile Boolean jsRuntimesSupported;
     private final java.util.concurrent.atomic.AtomicBoolean jsRuntimeDetectionStarted =
             new java.util.concurrent.atomic.AtomicBoolean();
+
+    /** A detecção dos runtimes de JavaScript já terminou (com ou sem runtime encontrado)? */
+    public boolean jsRuntimeReady() {
+        return jsRuntimes != null;
+    }
+
+    /**
+     * Texto curto dos runtimes de JavaScript que vão junto com a chamada ao
+     * yt-dlp, para o log: {@code "node (/usr/bin/node), quickjs (/opt/palco/bin/qjs)"}.
+     */
+    static String describeJsRuntimes(List<String> jsOptions) {
+        if (jsOptions == null || jsOptions.isEmpty()) {
+            return "";
+        }
+        List<String> names = new ArrayList<>();
+        for (int i = 0; i < jsOptions.size(); i++) {
+            String option = jsOptions.get(i);
+            if ("--js-runtimes".equals(option)) {
+                if (i + 1 < jsOptions.size()) {
+                    names.add(jsOptions.get(++i));
+                }
+            } else if (option != null && !option.isBlank()) {
+                names.add(option);
+            }
+        }
+        return String.join(", ", names);
+    }
+
+    /** Argumentos do yt-dlp para o log: sem os parâmetros das URLs e em tamanho curto. */
+    static String summarizeArgs(List<String> args) {
+        if (args == null || args.isEmpty()) {
+            return "";
+        }
+        List<String> parts = new ArrayList<>();
+        for (String arg : args) {
+            if (arg != null && (arg.startsWith("http://") || arg.startsWith("https://"))) {
+                parts.add(Diag.shortUrl(arg));
+            } else {
+                parts.add(arg == null ? "" : arg);
+            }
+        }
+        String text = String.join(" ", parts).replaceAll("\\s+", " ").trim();
+        return text.length() > 200 ? text.substring(0, 200) + "…" : text;
+    }
 
     private boolean supportsJsRuntimes() {
         Boolean cached = jsRuntimesSupported;
@@ -630,7 +677,14 @@ public final class YtDlp {
      */
     public ProcessResult run(List<String> args, Duration timeout, java.util.function.BooleanSupplier cancelled) {
         List<String> cmd = new ArrayList<>(commandPrefix());
-        cmd.addAll(jsRuntimeOptions());
+        List<String> js = jsRuntimeOptions();
+        if (!js.isEmpty()) {
+            // O momento em que o runtime de JavaScript é chamado (junto com o
+            // yt-dlp) e qual runtime foi usado, para investigar demora/erro.
+            Diag.log("ytdlp", "Runtime JS chamado: " + describeJsRuntimes(js)
+                    + " — yt-dlp " + summarizeArgs(args));
+        }
+        cmd.addAll(js);
         cmd.addAll(args);
         try {
             return runner.run(cmd, timeout, cancelled);

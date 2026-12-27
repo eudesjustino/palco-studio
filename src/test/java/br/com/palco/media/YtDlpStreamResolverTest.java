@@ -90,4 +90,70 @@ class YtDlpStreamResolverTest {
         assertEquals(0, PlaybackService.nextLowerHeight(360), "360p é o piso: não desce mais");
         assertEquals(0, PlaybackService.nextLowerHeight(240));
     }
+
+    @Test
+    void degrausParaSubirAQualidadeQuandoARedeSobra() {
+        assertEquals(480, PlaybackService.nextHigherHeight(360, 1080));
+        assertEquals(720, PlaybackService.nextHigherHeight(480, 1080));
+        assertEquals(1080, PlaybackService.nextHigherHeight(720, 1080));
+        assertEquals(0, PlaybackService.nextHigherHeight(1080, 1080), "não passa do máximo da Administração");
+        assertEquals(0, PlaybackService.nextHigherHeight(1080, 720), "já está acima do máximo: não sobe");
+        assertEquals(720, PlaybackService.nextHigherHeight(480, 720));
+        assertEquals(0, PlaybackService.nextHigherHeight(720, 720));
+        assertEquals(1440, PlaybackService.nextHigherHeight(1080, 2160));
+        assertEquals(2160, PlaybackService.nextHigherHeight(1440, 2160));
+        assertEquals(0, PlaybackService.nextHigherHeight(2160, 2160));
+        assertEquals(0, PlaybackService.nextHigherHeight(0, 1080), "sem altura definida não inventa degrau");
+    }
+
+    @Test
+    void decisaoDeQualidadeSobeQuandoARedeSobra() {
+        // rede 3x o necessário, buffer à frente de 20 s, 3 avisos seguidos, 10 s de vídeo
+        assertEquals(720, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
+                10_000, 60_000, 0, 3, 0, 0, 20_000));
+        assertEquals(1080, PlaybackService.qualityTarget(2.0, 15.0, 720, 1080, true,
+                10_000, 60_000, 0, 3, 0, 1, 20_000));
+        // ainda sem avisos suficientes (2 s) ou cedo demais no vídeo
+        assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
+                10_000, 60_000, 0, 2, 0, 0, 20_000));
+        assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
+                4_000, 60_000, 0, 3, 0, 0, 20_000));
+        // perto do fim (menos de 20 s por tocar), ou já subiu 2 vezes
+        assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
+                45_000, 60_000, 0, 3, 0, 0, 20_000));
+        assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
+                10_000, 60_000, 0, 3, 0, 2, 20_000));
+        // no máximo da Administração não há para onde subir
+        assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 1080, 1080, true,
+                10_000, 60_000, 0, 3, 0, 0, 20_000));
+        // rede boa mas buffer à frente curto, ou folga de banda pequena
+        assertEquals(0, PlaybackService.qualityTarget(3.0, 10.0, 480, 1080, true,
+                10_000, 60_000, 0, 3, 0, 0, 20_000));
+        assertEquals(0, PlaybackService.qualityTarget(1.6, 20.0, 480, 1080, true,
+                10_000, 60_000, 0, 3, 0, 0, 20_000));
+    }
+
+    @Test
+    void decisaoDeQualidadeDesceQuandoARedeAperta() {
+        assertEquals(720, PlaybackService.qualityTarget(0.8, 2.0, 1080, 1080, true,
+                1_000, 60_000, 2, 0, 0, 0, 20_000));
+        assertEquals(480, PlaybackService.qualityTarget(1.0, 0.0, 720, 1080, true,
+                1_000, 60_000, 2, 0, 1, 0, 20_000));
+        // um aviso só não basta; nem antes de 3,5 s de medição
+        assertEquals(0, PlaybackService.qualityTarget(0.8, 2.0, 1080, 1080, true,
+                1_000, 60_000, 1, 0, 0, 0, 20_000));
+        assertEquals(0, PlaybackService.qualityTarget(0.8, 2.0, 1080, 1080, false,
+                1_000, 60_000, 2, 0, 0, 0, 20_000));
+        // respeita a espera de 15 s e o limite de 3 quedas
+        assertEquals(0, PlaybackService.qualityTarget(0.8, 2.0, 1080, 1080, true,
+                1_000, 60_000, 2, 0, 0, 0, 5_000));
+        assertEquals(0, PlaybackService.qualityTarget(0.8, 2.0, 1080, 1080, true,
+                1_000, 60_000, 2, 0, 3, 0, 20_000));
+        // 360p é o piso
+        assertEquals(0, PlaybackService.qualityTarget(0.5, 0.0, 360, 1080, true,
+                1_000, 60_000, 2, 0, 0, 0, 20_000));
+        // rede boa mas sem os avisos de queda: não desce mesmo com buffer curto
+        assertEquals(0, PlaybackService.qualityTarget(3.0, 2.0, 1080, 1080, true,
+                1_000, 60_000, 2, 0, 0, 0, 20_000));
+    }
 }

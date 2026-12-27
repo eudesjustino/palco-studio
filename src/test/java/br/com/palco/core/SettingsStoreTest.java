@@ -111,12 +111,58 @@ class SettingsStoreTest {
     }
 
     @Test
+    void volumeEMudoDoShowEPreviewSaoPersistidos() {
+        Path file = tempDir.resolve("settings.json");
+        ObjectMapper mapper = new ObjectMapper();
+        SettingsStore store = new SettingsStore(file, mapper);
+        AppSettings s = store.settings();
+        s.showVolume = 35;
+        s.showMuted = true;
+        s.previewVolume = 42;
+
+        AppSettings copia = s.copy();
+        assertTrue(copia.showMuted, "o copy() leva o mudo do show");
+        assertEquals(35, copia.showVolume);
+        assertEquals(42, copia.previewVolume);
+        copia.showMuted = false;
+        assertTrue(s.showMuted, "copy() é independente do original");
+
+        store.replace(copia);
+        AppSettings recarregado = new SettingsStore(file, mapper).settings();
+        assertEquals(35, recarregado.showVolume);
+        assertFalse(recarregado.showMuted);
+        assertEquals(42, recarregado.previewVolume);
+    }
+
+    @Test
     void arquivoCorrompidoNaoImpedeInicializacao() throws Exception {
         Path file = tempDir.resolve("settings.json");
         Files.writeString(file, "{ isso não é json válido");
         SettingsStore store = new SettingsStore(file, new ObjectMapper());
         assertEquals(0, store.settings().operatorScreen);
         assertTrue(store.settings().operatorMaximized);
+    }
+
+    @Test
+    void imagemDeEsperaDoShowEhPersistidaEPadraoEhTelaPreta() {
+        Path file = tempDir.resolve("settings.json");
+        ObjectMapper mapper = new ObjectMapper();
+        SettingsStore store = new SettingsStore(file, mapper);
+        assertEquals("", store.settings().showIdleImage, "padrão: tela preta (sem imagem)");
+
+        AppSettings s = store.settings();
+        s.showIdleImage = "  /tmp/espera.png  ";
+        AppSettings copia = s.copy();
+        assertEquals("  /tmp/espera.png  ", copia.showIdleImage, "o copy() leva a imagem de espera");
+
+        store.replace(s);
+        assertEquals("/tmp/espera.png", new SettingsStore(file, mapper).settings().showIdleImage,
+                "validate() apara espaços e o arquivo salva o caminho");
+
+        AppSettings semImagem = new AppSettings();
+        semImagem.showIdleImage = null;
+        semImagem.validate();
+        assertEquals("", semImagem.showIdleImage, "null vira vazio (tela preta)");
     }
 
     @Test

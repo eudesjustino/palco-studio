@@ -15,6 +15,8 @@ public class AppSettings {
     public boolean showCloseAtQueueEnd = true;
     public boolean showHideCursor = true;
     public int showVolume = 80;
+    /** Show silenciado: o próximo vídeo já começa sem som, como o operador deixou. */
+    public boolean showMuted = false;
     public boolean autoAdvance = false;
     /**
      * Aba "Ao vivo" quadro a quadro (padrão): o show decodifica o vídeo uma vez
@@ -22,6 +24,11 @@ public class AppSettings {
      * desligado, a aba usa um segundo player (espelho) como reserva.
      */
     public boolean showMirrorFrameExact = true;
+    /**
+     * Imagem de espera da tela do show (arquivo .png/.jpg escolhido na
+     * Administração): aparece enquanto o vídeo carrega. Vazio = tela preta (padrão).
+     */
+    public String showIdleImage = "";
 
     // Prévia do operador
     public int previewVolume = 60;
@@ -72,6 +79,7 @@ public class AppSettings {
         cookiesFile = safe(cookiesFile);
         cookiesFromBrowser = safe(cookiesFromBrowser);
         downloadDir = safe(downloadDir);
+        showIdleImage = safe(showIdleImage);
         pluginPort = clamp(pluginPort, 1024, 65535);
     }
 
@@ -84,8 +92,10 @@ public class AppSettings {
         c.showCloseAtQueueEnd = showCloseAtQueueEnd;
         c.showHideCursor = showHideCursor;
         c.showVolume = showVolume;
+        c.showMuted = showMuted;
         c.autoAdvance = autoAdvance;
         c.showMirrorFrameExact = showMirrorFrameExact;
+        c.showIdleImage = showIdleImage;
         c.previewVolume = previewVolume;
         c.fadeOutMs = fadeOutMs;
         c.showStopFadeMs = showStopFadeMs;

@@ -42,15 +42,25 @@ public final class MediaRelay implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService executor;
     private final PrefetchCache prefetch;
+    private final BufferStore buffers;
     private final Map<String, RelaySession> sessions = new ConcurrentHashMap<>();
     private final AtomicLong seq = new AtomicLong();
     private final int port;
 
     public MediaRelay(Path tmpDir) throws IOException {
+        this(tmpDir, id -> true);
+    }
+
+    /**
+     * @param keepBuffer diz se o buffer de um vídeo deve ser guardado ao fechar
+     *                   a sessão (o Palco guarda o dos vídeos que estão na Fila)
+     */
+    public MediaRelay(Path tmpDir, java.util.function.Predicate<String> keepBuffer) throws IOException {
         this.dir = tmpDir.resolve("relay");
         Files.createDirectories(dir);
         cleanDir(dir);
-        this.prefetch = new PrefetchCache(tmpDir);
+        this.prefetch = new PrefetchCache(tmpDir, keepBuffer);
+        this.buffers = new BufferStore(tmpDir, BufferStore.DEFAULT_MAX_BYTES, keepBuffer);
         this.server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         this.server.createContext("/r/", this::handle);
         this.executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -66,6 +76,11 @@ public final class MediaRelay implements AutoCloseable {
     /** Pré-carga do próximo item da fila (primeiros bytes já em disco). */
     public PrefetchCache prefetch() {
         return prefetch;
+    }
+
+    /** Buffers guardados dos vídeos da Fila (tocar de novo sem baixar tudo). */
+    public BufferStore buffers() {
+        return buffers;
     }
 
     /**
@@ -94,12 +109,38 @@ public final class MediaRelay implements AutoCloseable {
         String cacheKey = stream.cacheKey();
         Path seedVideo = null;
         Path seedAudio = null;
+        long knownVideoTotal = stream.totalBytes();
+        long knownAudioTotal = 0;
         if (cacheKey != null) {
-            // Aproveita os primeiros bytes que já foram baixados enquanto o item
-            // anterior tocava (pré-carga do próximo item da fila).
-            seedVideo = prefetch.take(cacheKey + "|v", stream.totalBytes());
+            // 1) O buffer guardado de quando o vídeo tocou antes (pode estar
+            //    inteiro): é o que deixa o mesmo vídeo abrir sem baixar tudo de novo.
+            // 2) A pré-carga dos primeiros bytes (item da fila ainda não tocado).
+            // Fica o maior dos dois.
+            BufferStore.Saved savedVideo = buffers.take(cacheKey, "v", knownVideoTotal);
+            Path prefVideo = prefetch.take(cacheKey + "|v", stream.totalBytes());
+            if (savedVideo != null && (prefVideo == null || sizeOf(savedVideo.file()) >= sizeOf(prefVideo))) {
+                seedVideo = savedVideo.file();
+                if (savedVideo.total() > 0) {
+                    knownVideoTotal = savedVideo.total();
+                }
+                discard(prefVideo);
+            } else {
+                seedVideo = prefVideo;
+                discard(savedVideo == null ? null : savedVideo.file());
+            }
             if (!audioUrls.isEmpty()) {
-                seedAudio = prefetch.take(cacheKey + "|a", stream.totalBytes());
+                BufferStore.Saved savedAudio = buffers.take(cacheKey, "a", 0);
+                Path prefAudio = prefetch.take(cacheKey + "|a", stream.totalBytes());
+                if (savedAudio != null && (prefAudio == null || sizeOf(savedAudio.file()) >= sizeOf(prefAudio))) {
+                    seedAudio = savedAudio.file();
+                    if (savedAudio.total() > 0) {
+                        knownAudioTotal = savedAudio.total();
+                    }
+                    discard(prefAudio);
+                } else {
+                    seedAudio = prefAudio;
+                    discard(savedAudio == null ? null : savedAudio.file());
+                }
             }
         }
         String id = Long.toString(seq.incrementAndGet(), 36);
@@ -107,19 +148,19 @@ public final class MediaRelay implements AutoCloseable {
         RelayTrack video = null;
         try {
             video = new RelayTrack("vídeo", false, videoUrls, BROWSER_USER_AGENT, YOUTUBE_REFERRER,
-                    dir.resolve(id + "-v.bin"), recovery, seedVideo, stream.totalBytes());
+                    dir.resolve(id + "-v.bin"), recovery, seedVideo, knownVideoTotal);
             RelayTrack audio = null;
             if (!audioUrls.isEmpty()) {
                 try {
                     audio = new RelayTrack("áudio", true, audioUrls, BROWSER_USER_AGENT, YOUTUBE_REFERRER,
-                            dir.resolve(id + "-a.bin"), recovery, seedAudio, 0);
+                            dir.resolve(id + "-a.bin"), recovery, seedAudio, knownAudioTotal);
                 } catch (IOException e) {
                     video.close();
                     throw e;
                 }
             }
             RelaySession session = new RelaySession(id, prefix + "v", video, audio == null ? null : prefix + "a", audio,
-                    () -> sessions.remove(id));
+                    () -> sessions.remove(id), cacheKey, buffers);
             sessions.put(id, session);
             return session;
         } catch (IOException e) {
@@ -139,6 +180,14 @@ public final class MediaRelay implements AutoCloseable {
         try {
             Files.deleteIfExists(seed);
         } catch (IOException ignored) {
+        }
+    }
+
+    private static long sizeOf(Path p) {
+        try {
+            return p == null ? -1 : Files.size(p);
+        } catch (IOException e) {
+            return -1;
         }
     }
 
@@ -187,8 +236,13 @@ public final class MediaRelay implements AutoCloseable {
 
     @Override
     public void close() {
+        // Síncrono: cada sessão fecha a faixa e entrega o arquivo ao BufferStore
+        // (vídeos que continuam na Fila) antes de a pasta do relay ser limpa.
         for (RelaySession s : sessions.values()) {
-            s.closeAsync();
+            try {
+                s.close();
+            } catch (RuntimeException ignored) {
+            }
         }
         sessions.clear();
         server.stop(0);
