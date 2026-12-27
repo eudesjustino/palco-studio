@@ -422,7 +422,7 @@ final class RelayTrack implements AutoCloseable {
                                     if (total < 0) {
                                         total = base + watermark;
                                     }
-                                    flushSpeed();
+                                    flushSpeed(true); // fim do arquivo: fecha a janela mesmo num download muito rápido
                                     lock.notifyAll();
                                 }
                             }
@@ -523,9 +523,19 @@ final class RelayTrack implements AutoCloseable {
 
     /** Fecha a janela de medição e atualiza a média móvel da velocidade (chamado com lock). */
     private void flushSpeed() {
+        flushSpeed(false);
+    }
+
+    /**
+     * Fecha a janela de medição e atualiza a média móvel da velocidade (chamado com lock).
+     * A janela periódica ignora intervalos menores que 2 ms (ruído); no fim do arquivo
+     * ({@code force}) qualquer intervalo positivo vale, para um download curto e rápido
+     * ainda ter velocidade medida.
+     */
+    private void flushSpeed(boolean force) {
         long now = System.nanoTime();
         long elapsed = now - speedWindowStart;
-        if (speedWindowBytes > 0 && elapsed > 2_000_000L) {
+        if (speedWindowBytes > 0 && (elapsed > 2_000_000L || (force && elapsed > 0))) {
             double inst = speedWindowBytes / (elapsed / 1_000_000_000.0);
             speedBps = speedBps <= 0 ? inst : speedBps * 0.55 + inst * 0.45;
         }

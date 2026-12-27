@@ -463,6 +463,12 @@ class RelayResilienceTest {
             Thread.sleep(20);
         }
         assertEquals(data.length, session.downloadedBytes());
+        // A velocidade fecha a janela no fim do arquivo; num runner rápido o último bloco
+        // pode ser escrito um instante antes do EOF ser lido.
+        long speedDeadline = System.currentTimeMillis() + 2_000;
+        while (session.videoSpeedBps() <= 0 && System.currentTimeMillis() < speedDeadline) {
+            Thread.sleep(20);
+        }
         assertTrue(session.videoSpeedBps() > 0, "a velocidade real do download é medida");
         assertEquals(data.length, session.videoAheadBytes(), "com o VLC ainda sem ler, todo o baixado está à frente");
 
