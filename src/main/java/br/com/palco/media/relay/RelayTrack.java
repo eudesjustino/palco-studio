@@ -166,6 +166,10 @@ final class RelayTrack implements AutoCloseable {
         this.name = name;
         this.audio = audio;
         this.urls = List.copyOf(urls);
+        // O host do disjuntor já vale antes de a thread de download começar: uma
+        // sessão fechada nos primeiros instantes precisa liberar o teste do
+        // servidor certo (antes ficava vazio e o disjuntor meio aberto prendia).
+        this.currentUrl = this.urls.get(0);
         this.headers = headersFor(headers);
         this.file = file;
         this.recovery = recovery;
@@ -1279,7 +1283,11 @@ final class RelayTrack implements AutoCloseable {
                 nothing = base + watermark == 0 && error == null;
             }
             if (nothing) {
-                hc.abandon(currentUrl); // fechou sem resposta: libera o teste do disjuntor
+                String url = currentUrl;
+                if (url == null || url.isBlank()) {
+                    url = urls.get(0);
+                }
+                hc.abandon(url); // fechou sem resposta: libera o teste do disjuntor
             }
         }
     }
