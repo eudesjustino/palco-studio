@@ -23,6 +23,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Uma "faixa" de mídia entregue ao VLC pelo relay local: o Palco baixa o
@@ -121,6 +122,13 @@ final class RelayTrack implements AutoCloseable {
     private boolean closed;
     /** Posição (absoluta, no arquivo do upstream) do último byte entregue ao VLC. */
     private long servedPos;
+    /**
+     * O vídeo já começou a tocar (ao menos um byte foi entregue ao VLC alguma
+     * vez). Não volta a {@code false} num seek: é o que distingue "falhou antes
+     * de começar" (aí quem resolve de novo é o PlaybackService) de "falhou no
+     * meio da reprodução, depois de um seek" (aí a própria faixa re-resolve).
+     */
+    private boolean started;
     /** Muda a cada reinício do download (seek); o worker descarta o que estava lendo. */
     private int generation;
     /** Velocidade medida (média móvel, bytes/s) e acumulador da janela atual. */
@@ -608,30 +616,43 @@ final class RelayTrack implements AutoCloseable {
         }
         CompletableFuture<HttpResponse<InputStream>> second =
                 CLIENT.sendAsync(request(altUrl, start), HttpResponse.BodyHandlers.ofInputStream());
-        CompletableFuture<Conn> winner = new CompletableFuture<>();
-        first.whenComplete((r, e) -> {
-            if (e != null) {
-                winner.completeExceptionally(e);
-            } else {
-                winner.complete(new Conn(r, idx));
-            }
-        });
-        second.whenComplete((r, e) -> {
-            if (e != null) {
-                winner.completeExceptionally(e);
-            } else {
-                winner.complete(new Conn(r, alt >= 0 ? alt : idx));
-            }
-        });
+        int secondIdx = alt >= 0 ? alt : idx;
+        // Vence a primeira resposta BOA (200/206). Um 403/5xx que chegue antes
+        // não pode ganhar de uma resposta boa que está a caminho: ele só é usado
+        // se as duas conexões terminarem sem nenhuma resposta boa (aí o worker
+        // troca de endereço ou re-resolve, como faria com a resposta da principal).
+        CompletableFuture<Conn> good = new CompletableFuture<>();
+        CompletableFuture<Conn> firstBad = new CompletableFuture<>();
+        CompletableFuture<Void> bothDone = new CompletableFuture<>();
+        CompletableFuture<Throwable> firstFailure = new CompletableFuture<>();
+        AtomicInteger pending = new AtomicInteger(2);
+        trackHedge(first, idx, good, firstBad, bothDone, pending, firstFailure);
+        trackHedge(second, secondIdx, good, firstBad, bothDone, pending, firstFailure);
         try {
-            Conn win = winner.get(RESPONSE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-            // A conexão perdedora é fechada assim que (se) responder.
-            closeWhenDone(first, win.response());
-            closeWhenDone(second, win.response());
-            Diag.log("relay", name + ": segunda conexão venceu em " + (System.nanoTime() - t0) / 1_000_000
-                    + " ms (endereço " + (win.urlIndex() == idx ? "principal" : "alternativo") + ")");
-            preferUrl(win.urlIndex(), idx);
-            return win;
+            CompletableFuture.anyOf(good, bothDone).get(RESPONSE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            if (good.isDone()) {
+                Conn win = good.get();
+                closeWhenDone(first, win.response());
+                closeWhenDone(second, win.response());
+                Diag.log("relay", name + ": segunda conexão venceu em " + (System.nanoTime() - t0) / 1_000_000
+                        + " ms (endereço " + (win.urlIndex() == idx ? "principal" : "alternativo") + ")");
+                preferUrl(win.urlIndex(), idx);
+                return win;
+            }
+            if (firstBad.isDone()) {
+                Conn win = firstBad.get();
+                closeWhenDone(first, win.response());
+                closeWhenDone(second, win.response());
+                Diag.log("relay", name + ": as duas conexões responderam, a primeira foi HTTP "
+                        + win.response().statusCode() + " (endereço "
+                        + (win.urlIndex() == idx ? "principal" : "alternativo") + ")");
+                return win;
+            }
+            closeWhenDone(first, null);
+            closeWhenDone(second, null);
+            Throwable why = firstFailure.getNow(null);
+            throw new IOException("não foi possível conectar ao servidor de vídeo (as duas conexões falharam"
+                    + (why == null ? "" : ": " + why) + ")");
         } catch (TimeoutException e) {
             closeWhenDone(first, null);
             closeWhenDone(second, null);
@@ -645,6 +666,28 @@ final class RelayTrack implements AutoCloseable {
             }
             throw new IOException("falha ao conectar ao servidor de vídeo: " + cause);
         }
+    }
+
+    /** Anota o resultado de uma das conexões do hedge (boa, com erro, ou falha). */
+    private void trackHedge(CompletableFuture<HttpResponse<InputStream>> f, int urlIndex,
+                            CompletableFuture<Conn> good, CompletableFuture<Conn> firstBad,
+                            CompletableFuture<Void> bothDone, AtomicInteger pending,
+                            CompletableFuture<Throwable> firstFailure) {
+        f.whenComplete((r, e) -> {
+            if (r != null) {
+                int code = r.statusCode();
+                if (code == 200 || code == 206) {
+                    good.complete(new Conn(r, urlIndex));
+                } else {
+                    firstBad.complete(new Conn(r, urlIndex));
+                }
+            } else if (e != null) {
+                firstFailure.complete(e);
+            }
+            if (pending.decrementAndGet() == 0) {
+                bothDone.complete(null);
+            }
+        });
     }
 
     /** Passa a usar o endereço que respondeu (as próximas retomadas vão direto nele). */
@@ -692,7 +735,10 @@ final class RelayTrack implements AutoCloseable {
                 return true;
             }
             refreshesNow = refreshes;
-            midPlay = base + watermark > 0;
+            // "No meio da reprodução" = já houve reprodução (mesmo que o buffer
+            // tenha sido descartado por um seek para o início) ou já há bytes
+            // em cache (pré-carga).
+            midPlay = started || base + watermark > 0;
         }
         TrackRecovery rec = recovery;
         if (rec != null && midPlay && refreshesNow < MAX_REFRESHES) {
@@ -849,7 +895,11 @@ final class RelayTrack implements AutoCloseable {
         long target = Math.max(0, newBase);
         InputStream toCancel;
         synchronized (lock) {
-            if (closed) {
+            // Depois de um erro fatal o worker já terminou: não há quem baixe
+            // no novo ponto. Limpar o erro aqui faria o VLC esperar
+            // SERVE_WAIT_MS por bytes que nunca viriam; o erro fica, e o
+            // atendimento responde 503 na hora (quem reabre é o PlaybackService).
+            if (closed || error != null) {
                 return;
             }
             boolean covered = target >= base && target < base + watermark;
@@ -860,7 +910,6 @@ final class RelayTrack implements AutoCloseable {
             base = target;
             watermark = 0;
             eof = false;
-            error = null;
             servedPos = target;
             generation++;
             speedWindowStart = System.nanoTime();
@@ -1001,6 +1050,7 @@ final class RelayTrack implements AutoCloseable {
                     raf.seek(pos - base);
                     raf.readFully(buf, 0, n);
                     servedPos = pos + n;
+                    started = true;
                     lock.notifyAll();
                 }
                 out.write(buf, 0, n);
