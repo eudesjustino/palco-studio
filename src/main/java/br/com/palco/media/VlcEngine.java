@@ -109,6 +109,16 @@ public final class VlcEngine implements AutoCloseable {
         return error;
     }
 
+    /** Versão do VLC carregado (ex.: "3.0.20 Vetinari"); vazio se o VLC não estiver carregado. */
+    public static String version() {
+        try {
+            String v = uk.co.caprica.vlcj.binding.lib.LibVlc.libvlc_get_version();
+            return v == null ? "" : v.trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
     public EmbeddedMediaPlayer newEmbeddedPlayer(ImageView imageView) {
         return newPlayer(new ImageViewVideoSurface(imageView));
     }

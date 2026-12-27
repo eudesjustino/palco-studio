@@ -170,8 +170,8 @@ public final class MainWindow {
         }
         playbackAttached = true;
         ctx.playback.attach(previewModal.imageView(), playerView.mirrorImageView(), showWindow);
-        if (!ctx.playback.vlcAvailable()) {
-            showVlcWarning(ctx.playback.vlcError());
+        if (!ctx.playback.engineAvailable()) {
+            showVlcWarning(ctx.playback.engineError());
         }
     }
 
@@ -467,7 +467,7 @@ public final class MainWindow {
     }
 
     private void showVlcWarning(String message) {
-        warningLabel.setText("VLC indisponível: " + (message == null || message.isBlank() ? "player não inicializado." : message));
+        warningLabel.setText("Player de vídeo indisponível: " + (message == null || message.isBlank() ? "player não inicializado." : message));
         warningBanner.setVisible(true);
         warningBanner.setManaged(true);
     }

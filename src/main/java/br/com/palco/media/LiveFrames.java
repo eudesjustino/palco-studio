@@ -73,6 +73,25 @@ public final class LiveFrames {
         int fmtHeight = format.getHeight();
         int[] pitches = format.getPitches();
         int srcPitch = pitches != null && pitches.length > 0 && pitches[0] > 0 ? pitches[0] : fmtWidth * BYTES_PER_PIXEL;
+        write(source, fmtWidth, fmtHeight, srcPitch, visibleWidth, visibleHeight);
+    }
+
+    /**
+     * Recebe um quadro já decodificado em BGRA/RV32 sem depender do vlcj (é o
+     * caminho usado pelo motor libmpv): {@code sourceWidth x sourceHeight} é o
+     * tamanho do buffer de origem, {@code srcPitch} o número de bytes por linha
+     * e {@code visibleWidth x visibleHeight} a área que a imagem deve mostrar.
+     */
+    public void write(ByteBuffer source, int sourceWidth, int sourceHeight, int srcPitch,
+                      int visibleWidth, int visibleHeight) {
+        if (source == null) {
+            return;
+        }
+        int fmtWidth = sourceWidth;
+        int fmtHeight = sourceHeight;
+        if (srcPitch <= 0) {
+            srcPitch = fmtWidth * BYTES_PER_PIXEL;
+        }
         // O VLC alinha o buffer (ex.: 1080 -> 1088/1152 linhas); a imagem mostra
         // só a área visível do vídeo (visibleWidth x visibleHeight).
         int width = visibleWidth > 0 && visibleWidth <= fmtWidth ? visibleWidth : fmtWidth;

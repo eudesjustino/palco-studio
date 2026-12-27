@@ -5,6 +5,10 @@ import br.com.palco.core.Diag;
 import br.com.palco.core.SettingsStore;
 import br.com.palco.domain.Video;
 import br.com.palco.download.DownloadStore;
+import br.com.palco.media.engine.PlaybackEngine;
+import br.com.palco.media.engine.PlaybackEngines;
+import br.com.palco.media.engine.mpv.MpvNative;
+import br.com.palco.media.engine.mpv.MpvPlayerSession;
 import br.com.palco.media.relay.MediaRelay;
 import br.com.palco.media.relay.PrefetchCache;
 import br.com.palco.media.relay.RelaySession;
@@ -180,7 +184,7 @@ public final class PlaybackService {
     /**
      * Fade-out do fim do vídeo: escurecimento da imagem (0 = normal, 1 = preta)
      * na prévia e no show. O som desce junto, no próprio player
-     * ({@link PlayerSession}).
+     * ({@link PlaybackEngine}).
      */
     private final DoubleProperty previewFade = new SimpleDoubleProperty(0);
     private final DoubleProperty showFade = new SimpleDoubleProperty(0);
@@ -197,14 +201,16 @@ public final class PlaybackService {
     private Timeline previewDeadline;
 
     private VlcEngine vlcEngine;
+    /** Motor escolhido na abertura: libmpv (produção) ou VLC (reserva). */
+    private PlaybackEngines.Kind engineKind = PlaybackEngines.Kind.VLC;
     private ImageView previewImageView;
     private ImageView showMirrorImageView;
-    private PlayerSession previewSession;
-    private PlayerSession showSession;
-    private PlayerSession mirrorSession;
+    private PlaybackEngine previewSession;
+    private PlaybackEngine showSession;
+    private PlaybackEngine mirrorSession;
     private ShowWindow showWindow;
-    private volatile boolean vlcAvailable;
-    private String vlcError = "Player ainda não inicializado.";
+    private volatile boolean engineAvailable;
+    private String engineError = "Player ainda não inicializado.";
     private boolean showFinishedHandled;
     /** Tentativa atual de reprodução da prévia e do show (ver MAX_ONLINE_ATTEMPTS). */
     private int previewAttempt;
@@ -226,7 +232,7 @@ public final class PlaybackService {
     /**
      * Quando {@code true}, a tentativa atual do show não usa {@code :start-time}:
      * a mídia abre do início e é posicionada em {@link #showStartMillis} assim
-     * que o vídeo realmente começa (ver {@code PlayerSession.play(..., startBySeek)}).
+     * que o vídeo realmente começa (ver {@code PlaybackEngine.play(..., startBySeek)}).
      */
     private boolean showSeekStart;
     /**
@@ -491,7 +497,7 @@ public final class PlaybackService {
      */
     public boolean attach(ImageView previewImageView, ImageView showMirrorImageView, ShowWindow window) {
         if (attached) {
-            return vlcAvailable;
+            return engineAvailable;
         }
         attached = true;
         this.showWindow = window;
@@ -543,27 +549,79 @@ public final class PlaybackService {
         });
         frameMode = settings.get() == null || settings.get().showMirrorFrameExact;
         try {
-            vlcEngine = new VlcEngine(appHome);
-            if (!vlcEngine.available()) {
-                vlcAvailable = false;
-                vlcError = vlcEngine.error();
-                showStatus.set("VLC indisponível");
-                return false;
+            // Motor de vídeo: libmpv é o motor de produção; o VLC fica como
+            // reserva (se a libmpv não estiver instalada ou o operador pedir VLC
+            // na Administração). A escolha vale até fechar o aplicativo.
+            MpvNative.setAppHome(appHome);
+            String preference = settings.get() == null ? PlaybackEngines.AUTO : settings.get().videoEngine;
+            boolean mpvOk = MpvNative.available();
+            PlaybackEngines.Kind kind = PlaybackEngines.choose(preference, mpvOk, true);
+            if (kind == PlaybackEngines.Kind.VLC) {
+                vlcEngine = new VlcEngine(appHome);
+                if (!vlcEngine.available()) {
+                    if (mpvOk) {
+                        // VLC pedido/esperado mas ausente: usa a libmpv.
+                        kind = PlaybackEngines.Kind.MPV;
+                    } else {
+                        engineKind = PlaybackEngines.Kind.VLC;
+                        engineAvailable = false;
+                        engineError = "Nenhum motor de vídeo disponível. " + MpvNative.error()
+                                + " Alternativa: " + vlcEngine.error();
+                        showStatus.set("Player indisponível");
+                        return false;
+                    }
+                }
             }
+            engineKind = kind;
             previewSession = newPreviewSession();
             showSession = newShowSession();
             // No modo quadro a quadro não existe espelho (não há segundo player).
             mirrorSession = frameMode ? null : newMirrorSession();
-            vlcAvailable = true;
-            vlcError = "";
+            engineAvailable = true;
+            engineError = "";
+            Diag.log("play", "Motor de vídeo: " + engineDescription()
+                    + " (preferência: " + PlaybackEngines.normalize(preference) + ")");
             return true;
         } catch (Throwable t) {
-            vlcAvailable = false;
-            vlcError = "Não foi possível inicializar o player: "
+            engineAvailable = false;
+            engineError = "Não foi possível inicializar o player: "
                     + (t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage());
             showStatus.set("Player indisponível");
             return false;
         }
+    }
+
+    /** Motor escolhido na abertura do aplicativo. */
+    public PlaybackEngines.Kind engineKind() {
+        return engineKind;
+    }
+
+    /** Nome curto do motor em uso para os logs: "libmpv" ou "VLC". */
+    private String engineLabel() {
+        return engineKind == PlaybackEngines.Kind.MPV ? "libmpv" : "VLC";
+    }
+
+    /** Descrição do motor em uso (ex.: "libmpv (mpv 0.37.0)" ou "VLC 3.0.20 Vetinari"). */
+    public String engineDescription() {
+        PlaybackEngine session = previewSession != null ? previewSession : showSession;
+        if (session != null) {
+            return session.engineVersion();
+        }
+        if (engineKind == PlaybackEngines.Kind.MPV) {
+            return "libmpv" + (MpvNative.version().isEmpty() ? "" : " (" + MpvNative.version() + ")");
+        }
+        return "VLC " + VlcEngine.version();
+    }
+
+    /**
+     * Cria uma sessão de reprodução no motor escolhido: libmpv (produção) ou
+     * VLC (reserva). Todas entregam os quadros ao mesmo {@link LiveFrames}.
+     */
+    private PlaybackEngine newPlayer(LiveFrames frames, String name, boolean silent, PlaybackEngine.Listener listener) {
+        if (engineKind == PlaybackEngines.Kind.MPV) {
+            return new MpvPlayerSession(MpvNative.library(), frames, name, silent, listener);
+        }
+        return new PlayerSession(vlcEngine, frames, name, silent, listener);
     }
 
     /**
@@ -579,9 +637,9 @@ public final class PlaybackService {
      * ignorados (um evento atrasado do player antigo não pode mexer na prévia ou no
      * show do player novo).
      */
-    private static PlayerSession.Listener guarded(java.util.function.BooleanSupplier current,
-                                                  PlayerSession.Listener delegate) {
-        return new PlayerSession.Listener() {
+    private static PlaybackEngine.Listener guarded(java.util.function.BooleanSupplier current,
+                                                  PlaybackEngine.Listener delegate) {
+        return new PlaybackEngine.Listener() {
             @Override
             public void onPlaying() {
                 if (current.getAsBoolean()) {
@@ -640,10 +698,10 @@ public final class PlaybackService {
         };
     }
 
-    private PlayerSession newPreviewSession() {
-        PlayerSession[] self = new PlayerSession[1];
-        PlayerSession session = new PlayerSession(vlcEngine, previewFrames, "preview",
-                guarded(() -> self[0] == previewSession, new PlayerSession.Listener() {
+    private PlaybackEngine newPreviewSession() {
+        PlaybackEngine[] self = new PlaybackEngine[1];
+        PlaybackEngine session = newPlayer(previewFrames, "preview", false,
+                guarded(() -> self[0] == previewSession, new PlaybackEngine.Listener() {
                 @Override
                 public void onPlaying() {
                     Platform.runLater(() -> {
@@ -700,9 +758,9 @@ public final class PlaybackService {
         return session;
     }
 
-    private PlayerSession newShowSession() {
-        PlayerSession[] self = new PlayerSession[1];
-        PlayerSession.Listener listener = guarded(() -> self[0] == showSession, new PlayerSession.Listener() {
+    private PlaybackEngine newShowSession() {
+        PlaybackEngine[] self = new PlaybackEngine[1];
+        PlaybackEngine.Listener listener = guarded(() -> self[0] == showSession, new PlaybackEngine.Listener() {
                 @Override
                 public void onPlaying() {
                     Platform.runLater(() -> {
@@ -775,16 +833,14 @@ public final class PlaybackService {
             });
         // Modo quadro a quadro: o player entrega os quadros ao LiveFrames (decodificação
         // única). Modo tradicional (reserva): o VLC desenha direto na ImageView do show.
-        PlayerSession session = frameMode
-                ? new PlayerSession(vlcEngine, liveFrames, "show", listener)
-                : new PlayerSession(vlcEngine, showFrames, "show", listener);
+        PlaybackEngine session = newPlayer(frameMode ? liveFrames : showFrames, "show", false, listener);
         self[0] = session;
         session.setMute(showMuted.get());
         return session;
     }
 
-    private PlayerSession newMirrorSession() {
-        PlayerSession session = new PlayerSession(vlcEngine, mirrorFrames, "mirror", true, new PlayerSession.Listener() {
+    private PlaybackEngine newMirrorSession() {
+        PlaybackEngine session = newPlayer(mirrorFrames, "mirror", true, new PlaybackEngine.Listener() {
                 @Override
                 public void onPlaying() {
                     Diag.log("play", "Espelho: começou a tocar");
@@ -812,7 +868,7 @@ public final class PlaybackService {
 
     /**
      * Fade-out da imagem no fim do vídeo: o quadro escurece até preto junto
-     * com o som (o volume desce no {@link PlayerSession}). O aviso de tempo do
+     * com o som (o volume desce no {@link PlaybackEngine}). O aviso de tempo do
      * VLC chega a cada ~250 ms, grosso demais para um escurecimento suave; por
      * isso, ao entrar no trecho final, um laço próprio lê a posição a cada
      * 50 ms e publica o escurecimento para as telas (telão, Ao vivo, prévia e
@@ -828,14 +884,14 @@ public final class PlaybackService {
 
     private void runFadeLoop() {
         try {
-            PlayerSession pPrev = null;
-            PlayerSession sPrev = null;
+            PlaybackEngine pPrev = null;
+            PlaybackEngine sPrev = null;
             double pPrevFade = 0.0;
             double sPrevFade = 0.0;
             boolean logged = false;
             while (true) {
-                PlayerSession ps = previewSession;
-                PlayerSession ss = showSession;
+                PlaybackEngine ps = previewSession;
+                PlaybackEngine ss = showSession;
                 long pl = previewLength.get();
                 long sl = showLength.get();
                 boolean pIn = inFadeWindow(ps, pl);
@@ -886,7 +942,7 @@ public final class PlaybackService {
     }
 
     /** O player está no trecho final do vídeo (onde a imagem escurece)? */
-    private static boolean inFadeWindow(PlayerSession session, long length) {
+    private static boolean inFadeWindow(PlaybackEngine session, long length) {
         if (session == null || length <= 0 || FadeOut.defaultMillis() <= 0) {
             return false;
         }
@@ -906,7 +962,7 @@ public final class PlaybackService {
      * Escurecimento da imagem (0..1) para a posição atual do player. Quando a
      * mídia termina dentro do trecho final, o quadro final fica preto (1.0).
      */
-    private static double fadeAt(PlayerSession session, long length) {
+    private static double fadeAt(PlaybackEngine session, long length) {
         if (session == null || length <= 0 || FadeOut.defaultMillis() <= 0) {
             return 0.0;
         }
@@ -974,7 +1030,7 @@ public final class PlaybackService {
         if (relay != null) {
             return relay.downloadedBytes();
         }
-        PlayerSession session = previewSession;
+        PlaybackEngine session = previewSession;
         return session == null ? -1 : session.readBytes();
     }
 
@@ -984,7 +1040,7 @@ public final class PlaybackService {
         if (relay != null) {
             return relay.downloadedBytes();
         }
-        PlayerSession session = showSession;
+        PlaybackEngine session = showSession;
         return session == null ? -1 : session.readBytes();
     }
 
@@ -995,7 +1051,7 @@ public final class PlaybackService {
      * era o que congelava o app ao trocar de vídeo, ao repetir uma tentativa e
      * ao fechar a prévia ou o show.
      */
-    private void dispose(PlayerSession session) {
+    private void dispose(PlaybackEngine session) {
         if (session == null) {
             return;
         }
@@ -1042,12 +1098,14 @@ public final class PlaybackService {
         }
     }
 
-    public boolean vlcAvailable() {
-        return vlcAvailable;
+    /** Há um motor de vídeo pronto (libmpv ou VLC)? */
+    public boolean engineAvailable() {
+        return engineAvailable;
     }
 
-    public String vlcError() {
-        return vlcError;
+    /** Motivo de o player não estar disponível (vazio quando está). */
+    public String engineError() {
+        return engineError;
     }
 
     // ------------------------------------------------------------------ prévia
@@ -1056,7 +1114,7 @@ public final class PlaybackService {
         if (video == null) {
             return;
         }
-        if (!ensureVlc()) {
+        if (!ensureEngine()) {
             return;
         }
         // Mesmo vídeo já preparando ou tocando: não recria o player nem repete a
@@ -1219,7 +1277,7 @@ public final class PlaybackService {
                 }
                 Diag.log("play", "Prévia " + video.id + (ready
                         ? ": primeiros bytes no buffer em " + (System.nanoTime() - openedAt) / 1_000_000 + " ms"
-                        : ": primeiros bytes ainda chegando; o VLC já vai abrir o relay")
+                        : ": primeiros bytes ainda chegando; o " + engineLabel() + " já vai abrir o relay")
                         + " (" + relay.describe() + ")");
             }
             awaitReleases();
@@ -1290,12 +1348,12 @@ public final class PlaybackService {
                 ? PlaybackSource.online(relay.videoUrl(), relay.audioUrl(), total)
                 : PlaybackSource.local(stream.localFile());
         Diag.log("play", "Prévia " + video.id + ": tentativa " + attempt + " (" + profileLabel(stream, relay) + ")");
-        PlayerSession session = previewSession;
+        PlaybackEngine session = previewSession;
         long resumeAt = previewResumeMillis;
         // O volume é o último escolhido pelo operador (o controle deslizante da
         // prévia), não o valor antigo que ficou no arquivo de configurações.
         boolean ok = session.play(source, previewVolume);
-        Diag.log("play", "Prévia " + video.id + ": VLC " + (ok ? "aceitou o stream" : "recusou o stream")
+        Diag.log("play", "Prévia " + video.id + ": " + engineLabel() + " " + (ok ? "aceitou o stream" : "recusou o stream")
                 + " (volume " + previewVolume + "%)");
         if (!ok) {
             handlePreviewFailure();
@@ -1322,7 +1380,7 @@ public final class PlaybackService {
      * sem ler nada, considera falha e deixa a escada de tentativas agir. Um
      * stream lento mas que está carregando não é interrompido.
      */
-    private void armPreviewWatchdog(long gen, int attempt, PlayerSession session) {
+    private void armPreviewWatchdog(long gen, int attempt, PlaybackEngine session) {
         stopPreviewWatch();
         long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis(), -1};
         previewWatch = new Timeline(new KeyFrame(Duration.millis(WATCH_POLL_MS), e -> {
@@ -1371,7 +1429,7 @@ public final class PlaybackService {
     }
 
     /** Mesmo vigia da prévia para a tela do show. */
-    private void armShowWatchdog(long gen, int attempt, PlayerSession session) {
+    private void armShowWatchdog(long gen, int attempt, PlaybackEngine session) {
         stopShowWatch();
         // state: [0] último progresso, [1] bytes lidos, [2] início, [3] bytes baixados, [4] tocando sem quadros desde
         long[] state = {System.currentTimeMillis(), -1, System.currentTimeMillis(), -1, 0};
@@ -1447,7 +1505,7 @@ public final class PlaybackService {
      * direções respeitam a espera de 15 s e têm limite por vídeo, e cada
      * validação/mudança vai para o palco.log.
      */
-    private void armQualityWatch(long gen, int attempt, PlayerSession session) {
+    private void armQualityWatch(long gen, int attempt, PlaybackEngine session) {
         boolean show = showSession == session;
         stopQualityWatch();
         qualityWatchArmedAt = System.currentTimeMillis();
@@ -2271,7 +2329,7 @@ public final class PlaybackService {
     }
 
     public void togglePreview() {
-        if (!ensureVlc()) {
+        if (!ensureEngine()) {
             return;
         }
         if (previewVideo.get() == null) {
@@ -2285,7 +2343,7 @@ public final class PlaybackService {
     }
 
     public void seekPreview(long millis) {
-        if (vlcAvailable && previewSession != null && previewVideo.get() != null) {
+        if (engineAvailable && previewSession != null && previewVideo.get() != null) {
             long target = Math.max(0, millis);
             long readNow = previewSeekBase(target);
             previewSession.seek(target);
@@ -2397,7 +2455,7 @@ public final class PlaybackService {
         if (video == null) {
             return;
         }
-        if (!ensureVlc()) {
+        if (!ensureEngine()) {
             return;
         }
         int index = playlist.playNow(video);
@@ -2405,7 +2463,7 @@ public final class PlaybackService {
     }
 
     public void playQueue() {
-        if (!ensureVlc()) {
+        if (!ensureEngine()) {
             return;
         }
         if (playlist.items().isEmpty()) {
@@ -2420,7 +2478,7 @@ public final class PlaybackService {
     }
 
     public void startShowAt(int index, long startMillis) {
-        if (!ensureVlc()) {
+        if (!ensureEngine()) {
             return;
         }
         if (index < 0 || index >= playlist.items().size()) {
@@ -2672,7 +2730,7 @@ public final class PlaybackService {
                 }
                 Diag.log("play", "Show " + video.id + (ready
                         ? ": primeiros bytes no buffer em " + (System.nanoTime() - openedAt) / 1_000_000 + " ms"
-                        : ": primeiros bytes ainda chegando; o VLC já vai abrir o relay")
+                        : ": primeiros bytes ainda chegando; o " + engineLabel() + " já vai abrir o relay")
                         + " (" + relay.describe() + ")");
             }
             awaitReleases();
@@ -2761,12 +2819,12 @@ public final class PlaybackService {
                 showFramesAtStart = liveFrames.frameCount();
                 showPlayStarted = true;
             }
-            PlayerSession session = showSession;
+            PlaybackEngine session = showSession;
             showFade.set(0);
             boolean ok = session.play(source, volume, showStartMillis, showSeekStart);
             // O mudo é o que o operador deixou na aba "Ao vivo" (e fica salvo).
             session.setMute(showMuted.get());
-            Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": VLC "
+            Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": " + engineLabel() + " "
                     + (ok ? "aceitou o stream" : "recusou o stream")
                     + " (volume " + volume + "%" + (showMuted.get() ? ", mudo" : "") + ")");
             if (!ok) {
@@ -2920,7 +2978,7 @@ public final class PlaybackService {
         if (!frameMode || !showPlayStarted || liveFrames.frameCount() != showFramesAtStart) {
             return false;
         }
-        PlayerSession session = showSession;
+        PlaybackEngine session = showSession;
         return showTime.get() >= STARTED_MS || (session != null && session.isPlaying());
     }
 
@@ -3143,7 +3201,7 @@ public final class PlaybackService {
     }
 
     public void showTogglePlay() {
-        if (!ensureVlc()) {
+        if (!ensureEngine()) {
             return;
         }
         if (!showActive.get()) {
@@ -3170,7 +3228,7 @@ public final class PlaybackService {
     }
 
     public void showNext() {
-        if (!ensureVlc()) {
+        if (!ensureEngine()) {
             return;
         }
         if (playlist.items().isEmpty()) {
@@ -3190,7 +3248,7 @@ public final class PlaybackService {
     }
 
     public void showPrevious() {
-        if (!ensureVlc()) {
+        if (!ensureEngine()) {
             return;
         }
         if (playlist.items().isEmpty()) {
@@ -3222,7 +3280,7 @@ public final class PlaybackService {
         if (stopFadeRunning) {
             return;
         }
-        PlayerSession session = showSession;
+        PlaybackEngine session = showSession;
         long fadeMs = stopFadeMillis();
         boolean onAir = fadeMs > 0 && session != null && showActive.get() && !showLoading.get()
                 && (showPlaying.get() || session.isPaused()) && showFade.get() < 0.98;
@@ -3282,7 +3340,7 @@ public final class PlaybackService {
     }
 
     public void showSeek(long millis) {
-        if (!vlcAvailable || !showActive.get() || showLoading.get() || showSession == null) {
+        if (!engineAvailable || !showActive.get() || showLoading.get() || showSession == null) {
             return;
         }
         long length = showLength.get();
@@ -3535,13 +3593,13 @@ public final class PlaybackService {
         mirrorSession.seek(target);
     }
 
-    private boolean ensureVlc() {
-        if (vlcAvailable) {
+    private boolean ensureEngine() {
+        if (engineAvailable) {
             return true;
         }
-        onError.accept(vlcError == null || vlcError.isBlank()
-                ? "Player de vídeo indisponível. Instale o VLC 3.0 ou superior."
-                : vlcError);
+        onError.accept(engineError == null || engineError.isBlank()
+                ? "Player de vídeo indisponível. Instale o libmpv (mpv) ou o VLC 3.0 ou superior."
+                : engineError);
         return false;
     }
 
@@ -3606,7 +3664,7 @@ public final class PlaybackService {
         executor.shutdownNow();
     }
 
-    private static void addRelease(List<Thread> list, PlayerSession session) {
+    private static void addRelease(List<Thread> list, PlaybackEngine session) {
         if (session == null) {
             return;
         }

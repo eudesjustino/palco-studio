@@ -58,6 +58,7 @@ No Windows: extraia o ZIP, abra a pasta e dê dois cliques em **`Palco Studio.ex
 - **Prévia nunca fica presa em “Tentando outro formato de vídeo...”**: o vigia da prévia só para quando a prévia realmente começa (o tempo anda ou chegam quadros), um fim de mídia durante o carregamento conta como falha e cada tentativa tem prazo de 100 s; passou disso, o app desiste daquela tentativa, tenta o próximo formato e, se todos falharem, mostra o aviso em vez de ficar carregando para sempre.
 - **Erro não deixa quadro antigo**: ao parar, encerrar ou dar erro, a imagem da prévia, do show e da aba Ao vivo é apagada (nada de quadro congelado atrás do aviso); quadros atrasados que cheguem depois de Parar ou de um erro são ignorados.
 - **Vale sempre o último pedido**: ao pedir outro vídeo, o pedido anterior é descartado na hora — a resolução do yt-dlp em andamento é encerrada (o processo é morto em vez de continuar consumindo rede) e o player antigo é solto antes do novo começar. Clicar de novo no mesmo vídeo que já está tocando ou carregando não reinicia nada (na prévia, o clique só retoma se estiver pausada). Se o VLC avisar “fim” muito antes do fim real do vídeo (o stream caiu no meio), o show não é encerrado: o app retoma do ponto em que o show começou (repetindo a tentativa em modo seek quando o show veio da prévia, ou tentando outro formato). Cada show começa sem estado do anterior (um erro de resolução online não cai mais no “reabrindo o arquivo local” do show passado).
+- **Motor de vídeo libmpv (com o VLC como reserva)**: a prévia e a tela do show tocam pelo **libmpv** (decodificação e render em software, com cada quadro entregue direto ao buffer das duas telas — o mesmo caminho do espelho quadro a quadro). Se a biblioteca do libmpv não estiver disponível, o app usa o **VLC 3** automaticamente, sem mudar nada. O motor em uso aparece na Administração (grupo **Motor de vídeo**), onde também se escolhe **Automático** (padrão), **libmpv** ou **VLC**. No Linux, instale o libmpv (`sudo apt install libmpv2`); no Windows, coloque `libmpv-2.dll` na pasta `bin` do app (ou aponte `-Dpalco.mpv.lib` / `PALCO_MPV_LIB`); sem ele, o VLC (que já vem no pacote Windows) assume.
 - **Abre rápido**: o primeiro item da fila já é resolvido ao abrir o app, cada linha da fila ao passar o mouse, o próximo vídeo da fila é preparado enquanto o atual toca, e a tela do show abre no instante do clique. No caminho online o VLC abre o relay imediatamente e aguarda os primeiros bytes dentro do próprio relay, de modo que o tempo de abertura do player corre em paralelo com o tempo de rede. A JVM usa G1 com 768 MB de heap. O relay ainda abre uma segunda conexão em paralelo se a primeira não responder em 400 ms e aproveita a pré-carga do próximo item da fila (6 MB).
 - **Download**: yt-dlp + ffmpeg (até 1080p, vídeo e áudio juntos num único MP4), progresso em porcentagem, cancelar, e pasta configurável com subpasta do dia (`2026-12-25`). Ao remover o item ou limpar a fila, o arquivo baixado é apagado.
 - **Cookies automáticos**: o app mantém sozinho um arquivo de cookies próprio (`cookies.txt` na pasta de dados), exportado do navegador padrão do computador (Chrome, Edge, Firefox, Brave, Opera, Vivaldi ou Chromium) pelo próprio yt-dlp, sem o usuário configurar nada. O arquivo vale por 20 minutos e é renovado antes de resolver um link; se o navegador não devolver cookies, o arquivo anterior é mantido. Basta manter o navegador padrão com a conta do YouTube conectada.
@@ -103,6 +104,8 @@ br.com.palco
 │                              YouTube), YtDlpSearchProvider (reserva) — porta SearchProvider
 ├── media                      PlaybackService, PlayerSession, BufferTracker, VlcEngine, LiveFrames,
 │                              ShowWindow, YtDlpStreamResolver, ResolvedStream, StreamResolver
+│   └── engine                 PlaybackEngine (contrato do motor), PlaybackEngines (escolha auto/libmpv/VLC),
+│       └── mpv                MpvLibrary (JNA), MpvNative (carrega a biblioteca), MpvPlayerSession
 ├── download                   DownloadService, DownloadStore, DownloadHandle
 ├── playlist                   PlaylistService (fila observável), QueueStore (queue.json)
 ├── api                        LocalApiServer (API local 127.0.0.1 do plugin do navegador)
@@ -121,10 +124,10 @@ O pacote inclui ainda o **ffmpeg** (`bin\ffmpeg.exe` no Windows), usado pelo yt-
 
 ## Desenvolvimento
 
-Requisitos: JDK 21, Maven 3.8+, VLC 3 (para tocar vídeos) e yt-dlp no PATH (ou `PALCO_YTDLP`).
+Requisitos: JDK 21, Maven 3.8+, **libmpv** (Linux: `libmpv2`; Windows: `libmpv-2.dll` em `bin/` ou `-Dpalco.mpv.lib`) — ou **VLC 3** como reserva — e yt-dlp no PATH (ou `PALCO_YTDLP`). Os testes de integração do libmpv (`MpvPlayerSessionTest`) precisam do libmpv e do ffmpeg e se pulam sozinhos quando não os encontram.
 
 ```bash
-mvn test                 # 212 testes unitários (busca, buffer, quadro (LiveFrames), fade-out (FadeOut), runtime de JavaScript (QuickJsAsset, YtDlpJsLog), binários (BinaryManager), retentativas de rede (Net), download, miniaturas, fila, fila persistente, API local, links, paths, settings, stream, processos, relay e resiliência da reprodução online (RelayResilience), buffer da fila como cache (BufferStore, BufferCache), imagem de espera do show (ShowIdleImage), telemetria/qualidade do show (ShowTelemetry, PlayerViewQuality), cookies automáticos (AutoCookies) e acesso ao link — cabeçalhos, planos e recusa 403/410 (LinkAccess))
+mvn test                 # 228 testes (busca, buffer, quadro (LiveFrames), fade-out (FadeOut), runtime de JavaScript (QuickJsAsset, YtDlpJsLog), binários (BinaryManager), retentativas de rede (Net), download, miniaturas, fila, fila persistente, API local, links, paths, settings, stream, processos, relay e resiliência da reprodução online (RelayResilience), buffer da fila como cache (BufferStore, BufferCache), imagem de espera do show (ShowIdleImage), telemetria/qualidade do show (ShowTelemetry, PlayerViewQuality), cookies automáticos (AutoCookies), acesso ao link — cabeçalhos, planos e recusa 403/410 (LinkAccess) — e o motor de vídeo: escolha automática/libmpv/VLC (PlaybackEngines) e integração com o libmpv real (MpvPlayerSession))
 mvn -DskipTests package  # gera o jar em target/ (palco-studio-*.jar) e target/lib
 (cd plugin && bash build.sh)  # gera dist/plugin/PalcoStudio-Plugin-*.zip e copia plugin/ para os pacotes
 mvn -q -DskipTests compile
@@ -134,7 +137,7 @@ DISPLAY=:99 java -Dpalco.home=$PWD -Dprism.order=sw \
 
 Propriedades úteis: `-Dpalco.home=<pasta do app>`, `-Dpalco.dataDir=<pasta de dados>` (padrão `~/.palco-studio`), `PALCO_YTDLP`, `PALCO_DATA_DIR`, `PALCO_HOME`. No Linux, para testar em tela virtual: `Xvfb :99 -screen 0 1600x1000x24 &` e `DISPLAY=:99 openbox &`.
 
-O pacote Linux (`dist/PalcoStudio-Linux-x64`) usa o Java 21 e o VLC do sistema: `./iniciar-palco-studio.sh`.
+O pacote Linux (`dist/PalcoStudio-Linux-x64`) usa o Java 21 do sistema e toca pelo libmpv (`sudo apt install libmpv2`) ou, se ele não estiver instalado, pelo VLC 3 do sistema: `./iniciar-palco-studio.sh`.
 
 ## Estrutura do pacote Windows
 
@@ -171,4 +174,4 @@ Dados do usuário no Windows: `%USERPROFILE%\.palco-studio\` (`settings.json`, `
 
 ## Licenças
 
-O código do Palco Studio acompanha a entrega; as bibliotecas de terceiros mantêm suas licenças (VLC GPLv2+, OpenJFX e Temurin GPLv2 com Classpath Exception, vlcj GPLv3, yt-dlp Unlicense, Jackson/SLF4J/JNA Apache 2.0 ou LGPL 2.1). Consulte `licencas/` no pacote.
+O código do Palco Studio acompanha a entrega; as bibliotecas de terceiros mantêm suas licenças (libmpv/mpv GPLv2+ ou LGPLv2.1+, VLC GPLv2+, OpenJFX e Temurin GPLv2 com Classpath Exception, vlcj GPLv3, yt-dlp Unlicense, Jackson/SLF4J/JNA Apache 2.0 ou LGPL 2.1). Consulte `licencas/` no pacote.

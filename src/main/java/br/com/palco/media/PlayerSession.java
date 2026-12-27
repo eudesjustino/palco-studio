@@ -1,5 +1,6 @@
 package br.com.palco.media;
 
+import br.com.palco.media.engine.PlaybackEngine;
 import javafx.scene.image.ImageView;
 import uk.co.caprica.vlcj.binding.internal.libvlc_media_stats_t;
 import uk.co.caprica.vlcj.binding.internal.libvlc_media_t;
@@ -26,31 +27,19 @@ import java.util.concurrent.TimeUnit;
  * desejado é reaplicado a cada atualização de tempo até coincidir com o que o
  * player está usando de fato.</p>
  */
-public final class PlayerSession {
-    public interface Listener {
-        default void onPlaying() {
-        }
+public final class PlayerSession implements PlaybackEngine {
+    /** Mantido por compatibilidade: é o mesmo contrato de {@link PlaybackEngine.Listener}. */
+    public interface Listener extends PlaybackEngine.Listener {
+    }
 
-        default void onPaused() {
-        }
+    @Override
+    public String engineName() {
+        return "vlc";
+    }
 
-        default void onStopped() {
-        }
-
-        default void onFinished() {
-        }
-
-        default void onTime(long millis) {
-        }
-
-        default void onLength(long millis) {
-        }
-
-        default void onError() {
-        }
-
-        default void onBuffering(float percent) {
-        }
+    @Override
+    public String engineVersion() {
+        return "VLC " + VlcEngine.version();
     }
 
     private static final boolean SEEK_DEBUG = Boolean.getBoolean("palco.seek.debug");
@@ -68,7 +57,7 @@ public final class PlayerSession {
 
     private final EmbeddedMediaPlayer player;
     private final String name;
-    private final Listener listener;
+    private final PlaybackEngine.Listener listener;
     private volatile long seekTarget = -1;
     private volatile long seekRequestedAt;
     /**
@@ -108,11 +97,11 @@ public final class PlayerSession {
      */
     private final ExecutorService closer;
 
-    public PlayerSession(VlcEngine engine, ImageView imageView, String name, Listener listener) {
+    public PlayerSession(VlcEngine engine, ImageView imageView, String name, PlaybackEngine.Listener listener) {
         this(engine, imageView, name, false, listener);
     }
 
-    public PlayerSession(VlcEngine engine, ImageView imageView, String name, boolean silent, Listener listener) {
+    public PlayerSession(VlcEngine engine, ImageView imageView, String name, boolean silent, PlaybackEngine.Listener listener) {
         this(name, silent, listener, engine.newEmbeddedPlayer(imageView));
     }
 
@@ -120,16 +109,16 @@ public final class PlayerSession {
      * Player em modo "quadro a quadro": os quadros decodificados vão para o
      * sink compartilhado ({@link LiveFrames}) em vez de uma ImageView própria.
      */
-    public PlayerSession(VlcEngine engine, LiveFrames frames, String name, Listener listener) {
+    public PlayerSession(VlcEngine engine, LiveFrames frames, String name, PlaybackEngine.Listener listener) {
         this(engine, frames, name, false, listener);
     }
 
     /** Player "quadro a quadro" sem áudio (espelho da tela "Ao vivo"). */
-    public PlayerSession(VlcEngine engine, LiveFrames frames, String name, boolean silent, Listener listener) {
+    public PlayerSession(VlcEngine engine, LiveFrames frames, String name, boolean silent, PlaybackEngine.Listener listener) {
         this(name, silent, listener, engine.newFramePlayer(frames));
     }
 
-    private PlayerSession(String name, boolean silent, Listener listener, EmbeddedMediaPlayer player) {
+    private PlayerSession(String name, boolean silent, PlaybackEngine.Listener listener, EmbeddedMediaPlayer player) {
         this.listener = listener;
         this.name = name;
         this.silent = silent;

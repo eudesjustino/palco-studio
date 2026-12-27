@@ -57,6 +57,12 @@ public class AppSettings {
      * são migrados uma única vez em {@link #validate()}: o avanço automático passa a
      * vir desativado. Arquivos já na revisão 2 mantêm a escolha do operador.
      */
+    /**
+     * Motor de vídeo: {@code "auto"} (libmpv quando instalada; senão VLC),
+     * {@code "mpv"} (libmpv) ou {@code "vlc"} (VLC). Vale na próxima abertura.
+     */
+    public String videoEngine = "auto";
+
     public int settingsRevision = 0;
 
     public void validate() {
@@ -81,6 +87,8 @@ public class AppSettings {
         downloadDir = safe(downloadDir);
         showIdleImage = safe(showIdleImage);
         pluginPort = clamp(pluginPort, 1024, 65535);
+        String engine = videoEngine == null ? "" : videoEngine.trim().toLowerCase(java.util.Locale.ROOT);
+        videoEngine = engine.equals("mpv") || engine.equals("vlc") ? engine : "auto";
     }
 
     public AppSettings copy() {
@@ -96,6 +104,7 @@ public class AppSettings {
         c.autoAdvance = autoAdvance;
         c.showMirrorFrameExact = showMirrorFrameExact;
         c.showIdleImage = showIdleImage;
+        c.videoEngine = videoEngine;
         c.previewVolume = previewVolume;
         c.fadeOutMs = fadeOutMs;
         c.showStopFadeMs = showStopFadeMs;

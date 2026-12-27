@@ -1009,7 +1009,7 @@ final class RelayTrack implements AutoCloseable {
             beyondEnd = total > 0 && start >= total;
             needRestart = !beyondEnd && (start < base || start > base + watermark);
         }
-        Diag.log("relay", name + ": VLC pediu " + (range == null ? "o arquivo inteiro" : range)
+        Diag.log("relay", name + ": player pediu " + (range == null ? "o arquivo inteiro" : range)
                 + (needRestart ? " (reiniciando o download no ponto)" : " (do buffer)"));
         if (needRestart) {
             restartAt(start);

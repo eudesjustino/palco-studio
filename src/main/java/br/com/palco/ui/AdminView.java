@@ -62,7 +62,8 @@ public final class AdminView extends VBox {
     private final Label ytDlpSummary = new Label("—");
     private final Label quickJsSummary = new Label("—");
     private final Label ffmpegSummary = new Label("—");
-    private final Label vlcStatus = new Label();
+    private final ComboBox<String> videoEngine = new ComboBox<>();
+    private final Label engineStatus = new Label();
     private final Label dataDirLabel = new Label();
 
     private boolean loading;
@@ -125,6 +126,9 @@ public final class AdminView extends VBox {
         quality.getItems().setAll("720p (HD)", "1080p (Full HD)", "1440p (2K)", "2160p (4K)");
         quality.getStyleClass().add("palco-combo");
         quality.setPrefWidth(190);
+        videoEngine.getItems().setAll("Automático (libmpv; VLC como reserva)", "libmpv (motor de produção)", "VLC (reserva)");
+        videoEngine.getStyleClass().add("palco-combo");
+        videoEngine.setPrefWidth(300);
 
         showVolume.getStyleClass().add("accent-slider");
         showVolume.setPrefWidth(220);
@@ -155,8 +159,8 @@ public final class AdminView extends VBox {
         downloadDir.setPromptText("Padrão: pasta de dados do Palco");
         HBox.setHgrow(downloadDir, Priority.ALWAYS);
 
-        vlcStatus.getStyleClass().add("status-value");
-        vlcStatus.setWrapText(true);
+        engineStatus.getStyleClass().add("status-value");
+        engineStatus.setWrapText(true);
         dataDirLabel.getStyleClass().add("status-value");
         dataDirLabel.setWrapText(true);
         screensInfo.getStyleClass().add("field-hint");
@@ -516,8 +520,11 @@ public final class AdminView extends VBox {
                 settingRow("Pasta de downloads", "Onde os vídeos baixados são salvos. Dentro dela o Palco cria uma pasta "
                         + "com a data do dia (ex.: 2026-12-25): os vídeos baixados no mesmo dia ficam juntos. "
                         + "Vazio usa a pasta de dados do Palco.", downloadRow),
+                groupTitle("Motor de vídeo"),
+                settingRow("Motor", "Motor usado para tocar a prévia e a tela do show. A libmpv é o motor de "
+                        + "produção; o VLC fica como reserva. A troca vale na próxima abertura do aplicativo.", videoEngine),
+                settingRow("Em uso", "Motor carregado nesta sessão do aplicativo.", engineStatus),
                 groupTitle("Diagnóstico"),
-                settingRow("Status do VLC", "Player nativo usado na prévia e na tela do show.", vlcStatus),
                 settingRow("Pasta de dados", "Configurações, miniaturas, downloads e logs ficam aqui.", dataDirLabel),
                 new HBox(openFolder)
         );
@@ -620,6 +627,7 @@ public final class AdminView extends VBox {
             downloadDir.setText(s.downloadDir);
             pluginEnabled.setSelected(s.pluginEnabled);
             pluginPort.setText(String.valueOf(s.pluginPort));
+            videoEngine.getSelectionModel().select(engineIndex(s.videoEngine));
         } finally {
             loading = false;
         }
@@ -652,6 +660,7 @@ public final class AdminView extends VBox {
         s.downloadDir = downloadDir.getText() == null ? "" : downloadDir.getText().trim();
         s.pluginEnabled = pluginEnabled.isSelected();
         s.pluginPort = parsePort(pluginPort.getText(), current.pluginPort);
+        s.videoEngine = engineValue(videoEngine.getSelectionModel().getSelectedIndex());
         s.validate();
         return s;
     }
@@ -674,6 +683,9 @@ public final class AdminView extends VBox {
         if (before.operatorScreen != updated.operatorScreen) {
             host.toast("O monitor da tela do operador será aplicado na próxima abertura do aplicativo.", ToastType.INFO);
         }
+        if (!java.util.Objects.equals(before.videoEngine, updated.videoEngine)) {
+            host.toast("O motor de vídeo será aplicado na próxima abertura do aplicativo.", ToastType.INFO);
+        }
     }
 
     public void onShown() {
@@ -695,14 +707,21 @@ public final class AdminView extends VBox {
             return;
         }
 
-        if (ctx.playback.vlcAvailable()) {
-            vlcStatus.setText("VLC conectado · player pronto para prévia e tela do show");
-            vlcStatus.getStyleClass().removeAll("ok", "warn", "error");
-            vlcStatus.getStyleClass().add("ok");
+        if (ctx.playback.engineAvailable()) {
+            boolean mpv = ctx.playback.engineKind() == br.com.palco.media.engine.PlaybackEngines.Kind.MPV;
+            String text = ctx.playback.engineDescription() + (mpv
+                    ? " · motor de produção, pronto para prévia e tela do show"
+                    : " · motor de reserva, pronto para prévia e tela do show");
+            if (!mpv && !br.com.palco.media.engine.mpv.MpvNative.available()) {
+                text += " · libmpv não encontrada neste computador";
+            }
+            engineStatus.setText(text);
+            engineStatus.getStyleClass().removeAll("ok", "warn", "error");
+            engineStatus.getStyleClass().add("ok");
         } else {
-            vlcStatus.setText(ctx.playback.vlcError());
-            vlcStatus.getStyleClass().removeAll("ok", "warn", "error");
-            vlcStatus.getStyleClass().add("error");
+            engineStatus.setText(ctx.playback.engineError());
+            engineStatus.getStyleClass().removeAll("ok", "warn", "error");
+            engineStatus.getStyleClass().add("error");
         }
         dataDirLabel.setText(ctx.paths.dataDir().toString());
 
@@ -720,6 +739,23 @@ public final class AdminView extends VBox {
                     + (reason == null || reason.isBlank() ? "." : ": " + reason));
             pluginStatus.getStyleClass().add("error");
         }
+    }
+
+    private static int engineIndex(String value) {
+        String v = value == null ? "auto" : value.trim().toLowerCase(java.util.Locale.ROOT);
+        return switch (v) {
+            case "mpv" -> 1;
+            case "vlc" -> 2;
+            default -> 0;
+        };
+    }
+
+    private static String engineValue(int index) {
+        return switch (index) {
+            case 1 -> "mpv";
+            case 2 -> "vlc";
+            default -> "auto";
+        };
     }
 
     private static int qualityIndex(int maxHeight) {
