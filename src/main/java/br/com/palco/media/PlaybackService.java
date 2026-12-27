@@ -88,6 +88,12 @@ public final class PlaybackService {
     private static final long START_HARD_LIMIT_MS = 30_000;
     /** Tempo de vídeo já andando que conta como "começou a tocar". */
     private static final long STARTED_MS = 500;
+    /**
+     * Folga (ms) para o show assumir o relay que a prévia já está tocando: o
+     * ponto pedido pode ficar até 1 s à frente do que a prévia tocou — o buffer
+     * do relay já cobre esse trecho.
+     */
+    static final long ADOPT_AHEAD_TOLERANCE_MS = 1_000;
     /** Espera máxima pelas liberações de players em andamento antes de criar outro. */
     private static final long RELEASE_WAIT_MS = 1_500;
     /** Diferença tolerada entre o espelho ("Ao vivo") e o telão antes de reposicionar. */
@@ -273,6 +279,8 @@ public final class PlaybackService {
     /** Relay local (criado sob demanda): baixa o stream e o entrega ao VLC por 127.0.0.1. */
     private MediaRelay mediaRelay;
     private RelaySession previewRelay;
+    /** Stream resolvido que a prévia está tocando (o show assume o mesmo relay quando o vídeo vai para o telão). */
+    private ResolvedStream previewStream;
     private RelaySession showRelay;
     private RelaySession mirrorRelay;
     private final BufferTracker previewBuffer = new BufferTracker();
@@ -914,6 +922,7 @@ public final class PlaybackService {
         previewSession = null;
         closeRelay(previewRelay);
         previewRelay = null;
+        previewStream = null;
     }
 
     /** Descarta os players do show e do espelho; o próximo show cria players novos. */
@@ -1273,6 +1282,7 @@ public final class PlaybackService {
         previewMediaToken++;
         closeRelay(previewRelay);
         previewRelay = relay;
+        previewStream = stream;
         long total = relay != null ? relay.totalBytes() : stream.totalBytes();
         previewTotalBytes = total;
         previewBuffer.start(total);
@@ -1680,7 +1690,12 @@ public final class PlaybackService {
             RelaySession relay = null;
             boolean warm = false;
             try {
-                stream = resolver.resolveQuality(video, height, cancelled);
+                // O MESMO plano de acesso que fez o vídeo tocar (padrão, cookies do
+                // navegador ou outro cliente do YouTube): a troca de qualidade não
+                // pode voltar ao plano padrão, que pode ser justamente o que o
+                // servidor recusa (era o que deixava o seletor "Qualidade" sem efeito
+                // nos vídeos que só entraram depois da escada de acesso).
+                stream = resolver.resolveQuality(video, height, cancelled, accessPlan(showAccess));
                 if (cancelled.getAsBoolean()) {
                     finishQualityPrep(prep);
                     return;
@@ -1697,7 +1712,7 @@ public final class PlaybackService {
                         String error = relay.error();
                         relay.closeAsync();
                         finishQualityPrep(prep);
-                        Platform.runLater(() -> abortShowQualityChange(video, height,
+                        Platform.runLater(() -> qualityPrepFailed(video, height, why, up, manual,
                                 "servidor de vídeo recusou (" + error + ")", prep, gen, previousStatus));
                         return;
                     }
@@ -1709,7 +1724,8 @@ public final class PlaybackService {
                     return;
                 }
                 String reason = messageOf(e);
-                Platform.runLater(() -> abortShowQualityChange(video, height, reason, prep, gen, previousStatus));
+                Platform.runLater(() -> qualityPrepFailed(video, height, why, up, manual, reason, prep, gen,
+                        previousStatus));
                 return;
             }
             if (cancelled.getAsBoolean()) {
@@ -1838,6 +1854,32 @@ public final class PlaybackService {
                 : (goingUp ? "Melhorando a qualidade (" : "Ajustando a qualidade ao vivo (") + height + "p)...");
         resetShowSessions();
         beginShowPlayback(gen, stream, relay);
+    }
+
+    /**
+     * A preparação da nova qualidade falhou. Se o servidor de vídeo recusou o
+     * link (HTTP 403/410), tenta de novo com o próximo plano de acesso — a
+     * mesma escada do início do show: cookies do navegador renovados, depois
+     * outro cliente do YouTube — enquanto o vídeo continua no ar na qualidade
+     * atual. Esgotados os planos, o vídeo fica na qualidade em que estava.
+     */
+    private void qualityPrepFailed(Video video, int height, String why, boolean up, boolean manual, String reason,
+                                   long prep, long gen, String previousStatus) {
+        if (gen != showGen.get() || prep != qualityPrepGen || !showActive.get()) {
+            finishQualityPrep(prep);
+            return;
+        }
+        finishQualityPrep(prep);
+        if (isLinkRefused(reason) && canRetryOnline(video) && showAccess + 1 < accessSteps()) {
+            showAccess++;
+            resolver.invalidate(video.id);
+            Diag.log("play", "Show " + video.id + ": qualidade " + height + "p recusada (" + reason
+                    + "); tentando de novo com " + accessPlan(showAccess).label());
+            showStatus.set(previousStatus == null ? "" : previousStatus);
+            requestShowQualityChange(video, height, why, up, manual);
+            return;
+        }
+        abortShowQualityChange(video, height, reason, prep, gen, previousStatus);
     }
 
     /** A preparação da nova qualidade não deu certo: o vídeo continua na qualidade atual. */
@@ -2271,6 +2313,7 @@ public final class PlaybackService {
         }
         closeRelay(previewRelay);
         previewRelay = null;
+        previewStream = null;
         previewLoading.set(false);
         previewPlaying.set(false);
         previewVideo.set(null);
@@ -2426,8 +2469,6 @@ public final class PlaybackService {
         showStream = null;
         showFade.set(0);
         Diag.log("play", "Show: " + video.id + " — " + video.displayTitle());
-        Diag.log("play", "Show " + video.id + ": qualidade inicial " + showQualityHeight
-                + "p (máximo da Administração " + settings.get().maxHeight + "p; " + networkSummary() + ")");
         showVideo.set(video);
         showActive.set(true);
         showLoading.set(true);
@@ -2458,9 +2499,91 @@ public final class PlaybackService {
         // terminar ou foi interrompido) é liberado antes, sem carregar estado sujo.
         resetShowSessions();
 
+        // A prévia já está tocando ESTE vídeo online pelo relay local: o show
+        // assume a mesma sessão (mesmo buffer, mesmo download) — só a tela muda,
+        // sem resolver o vídeo de novo nem abrir outro stream.
+        AdoptedPreview adopted = takePreviewRelayForShow(video, wanted);
+        if (adopted != null) {
+            showAccess = previewAccess;
+            showDownshifts = previewDownshifts;
+            showUpshifts = previewUpshifts;
+            int height = previewQualityHeight > 0 ? previewQualityHeight : showQualityHeight;
+            showQualityHeight = height;
+            showQualityHeightProperty.set(height);
+            // Se o link expirar no meio, quem re-resolve agora é o show (com o
+            // plano de acesso que fez o vídeo tocar).
+            adopted.relay().adoptRecovery(showRecovery(video, gen));
+            Diag.log("play", "Show " + video.id + ": assumindo o stream da prévia — só a tela muda (qualidade "
+                    + height + "p, plano de acesso " + accessPlan(showAccess).label() + ", "
+                    + adopted.relay().describe() + ")");
+            executor.submit(() -> {
+                awaitReleases();
+                Platform.runLater(() -> {
+                    if (gen != showGen.get() || !showActive.get()) {
+                        closeRelay(adopted.relay());
+                        return;
+                    }
+                    beginShowPlayback(gen, adopted.stream(), adopted.relay());
+                    // Qualidade manual escolhida para o show: vale também para o
+                    // stream que veio da prévia (a troca prepara o novo formato
+                    // sem tirar o vídeo do ar).
+                    if (showManualQuality > 0 && showManualQuality != showQualityHeight) {
+                        requestShowQualityChange(video, showManualQuality, "escolha manual",
+                                showManualQuality > showQualityHeight, true);
+                    }
+                });
+            });
+            return;
+        }
+        Diag.log("play", "Show " + video.id + ": qualidade inicial " + showQualityHeight
+                + "p (máximo da Administração " + settings.get().maxHeight + "p; " + networkSummary() + ")");
         // O próximo item da fila é pré-carregado (link + primeiros megabytes)
         // assim que este começar a tocar (ver beginShowPlayback).
         resolveShow(video, gen, 0);
+    }
+
+    /** Relay da prévia entregue ao show: a mesma sessão (mesmo buffer) e o stream que a resolveu. */
+    private record AdoptedPreview(RelaySession relay, ResolvedStream stream) {
+    }
+
+    /**
+     * O show pode assumir o stream que a prévia já está tocando? Só quando é o
+     * mesmo vídeo, a prévia está online (relay saudável) e o ponto pedido não
+     * está à frente do que a prévia já tocou — assim o player do show lê do
+     * buffer que já existe, sem abrir outro download. Função pura, para teste.
+     */
+    static boolean canAdoptPreviewRelay(String previewVideoId, String showVideoId, boolean previewLocal,
+                                        boolean relayHealthy, long previewTimeMs, long startMillis) {
+        if (previewVideoId == null || showVideoId == null || !previewVideoId.equals(showVideoId)) {
+            return false;
+        }
+        if (previewLocal || !relayHealthy) {
+            return false;
+        }
+        return startMillis <= Math.max(0, previewTimeMs) + ADOPT_AHEAD_TOLERANCE_MS;
+    }
+
+    /**
+     * Entrega ao show o relay que a prévia está tocando, quando as condições de
+     * {@link #canAdoptPreviewRelay} valem: a sessão sai da prévia sem ser
+     * fechada (o player da prévia é parado, o relay continua) e passa a ser do
+     * show — mesmo download, mesmo buffer, mesma qualidade. Devolve {@code null}
+     * quando não há o que aproveitar; aí o show segue o caminho normal (resolve
+     * o vídeo e abre o seu próprio relay).
+     */
+    private AdoptedPreview takePreviewRelayForShow(Video video, long startMillis) {
+        RelaySession relay = previewRelay;
+        ResolvedStream stream = previewStream;
+        Video current = previewVideo.get();
+        boolean local = previewStreamLocal || stream == null || stream.local();
+        if (!canAdoptPreviewRelay(current == null ? null : current.id, video == null ? null : video.id,
+                local, relay != null && relay.error() == null, previewTime.get(), startMillis)) {
+            return null;
+        }
+        // Tira o relay da prévia sem fechá-lo: a partir daqui quem fecha é o show.
+        previewRelay = null;
+        previewStream = null;
+        return new AdoptedPreview(relay, stream);
     }
 
     /**

@@ -3,6 +3,7 @@ package br.com.palco.media;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class YtDlpStreamResolverTest {
@@ -38,10 +39,54 @@ class YtDlpStreamResolverTest {
     }
 
     @Test
-    void perfilPadraoContinuaPriorizandoProgressivoMp4() {
+    void perfilPadraoPrefereDashNaMaiorQualidade() {
         String padrao = YtDlpStreamResolver.formatSelector(1080, false);
-        assertTrue(padrao.startsWith("b[height<=1080][ext=mp4]"), padrao);
+        // primeiro da lista: DASH (vídeo + áudio em faixas separadas) em H.264 MP4 até 1080p
+        assertTrue(padrao.startsWith("bv*[height<=1080][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"), padrao);
         assertTrue(padrao.contains("bv*[height<=1080][ext=mp4]+ba[ext=m4a]"), padrao);
+        assertTrue(padrao.contains("bv*[height<=1080]+ba"), "aceita VP9/AV1 em webm se preciso: " + padrao);
+        // o arquivo único progressivo (que no YouTube para em 720p e às vezes só tem 360p) é o ÚLTIMO recurso
+        int dash = padrao.indexOf("+ba");
+        int progressivo = padrao.indexOf("/b[height<=");
+        assertTrue(dash >= 0 && progressivo > dash, "o progressivo só depois de todo o DASH: " + padrao);
+        assertTrue(padrao.endsWith("/b"), padrao);
+        // a altura máxima vale para todas as alternativas
+        for (String parte : padrao.split("/")) {
+            assertTrue(parte.equals("b") || parte.contains("height<=1080"), parte);
+        }
+    }
+
+    @Test
+    void perfilPadraoAcimaDe1080NaoPrendeOH264() {
+        // acima de 1080p o YouTube só oferece VP9/AV1: preferir H.264 prenderia o
+        // vídeo em 1080p mesmo com 1440p/2160p disponível
+        String padrao = YtDlpStreamResolver.formatSelector(2160, false);
+        assertTrue(padrao.startsWith("bv*[height<=2160][ext=mp4]+ba[ext=m4a]/bv*[height<=2160]+ba/"), padrao);
+        assertFalse(padrao.contains("vcodec^=avc1"), padrao);
+        for (String parte : padrao.split("/")) {
+            assertTrue(parte.equals("b") || parte.contains("height<=2160"), parte);
+        }
+    }
+
+    @Test
+    void showAssumeORelayDaPreviaSoNoMesmoVideoOnlineENoPontoCerto() {
+        // mesmo vídeo, online, show pedido no ponto em que a prévia está: aproveita o stream
+        assertTrue(PlaybackService.canAdoptPreviewRelay("abc", "abc", false, true, 40_000, 40_000));
+        // o botão manda o início quando a prévia está nos primeiros 2 s
+        assertTrue(PlaybackService.canAdoptPreviewRelay("abc", "abc", false, true, 1_500, 0));
+        // até 1 s à frente do que a prévia tocou ainda está no buffer
+        assertTrue(PlaybackService.canAdoptPreviewRelay("abc", "abc", false, true, 40_000, 41_000));
+        // outro vídeo: stream novo
+        assertFalse(PlaybackService.canAdoptPreviewRelay("abc", "xyz", false, true, 40_000, 0));
+        // prévia de arquivo local (baixado/do computador): não há relay para aproveitar
+        assertFalse(PlaybackService.canAdoptPreviewRelay("abc", "abc", true, true, 40_000, 0));
+        // relay com falha: o show resolve o vídeo e abre o seu
+        assertFalse(PlaybackService.canAdoptPreviewRelay("abc", "abc", false, false, 40_000, 0));
+        // ponto à frente do que a prévia já tem: o relay reiniciaria o download; o show abre o seu
+        assertFalse(PlaybackService.canAdoptPreviewRelay("abc", "abc", false, true, 40_000, 45_000));
+        // sem vídeo na prévia
+        assertFalse(PlaybackService.canAdoptPreviewRelay(null, "abc", false, true, 0, 0));
+        assertFalse(PlaybackService.canAdoptPreviewRelay("abc", null, false, true, 0, 0));
     }
 
     @Test

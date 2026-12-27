@@ -229,8 +229,19 @@ public final class YtDlpStreamResolver implements StreamResolver {
                     + "/b[height<=" + maxHeight + "]"
                     + "/b";
         }
-        return "b[height<=" + maxHeight + "][ext=mp4]/b[height<=" + maxHeight + "]"
-                + "/bv*[height<=" + maxHeight + "][ext=mp4]+ba[ext=m4a]/bv*[height<=" + maxHeight + "]+ba/b";
+        // Padrão: a MAIOR qualidade em DASH (vídeo e áudio em faixas separadas,
+        // baixadas pelo relay local) até o máximo da Administração. O arquivo
+        // único progressivo do YouTube vai só até 720p e muitas vezes só existe
+        // em 360p (formato 18): por isso fica como ÚLTIMO recurso, só para o
+        // vídeo que não tem faixas separadas. Até 1080p o H.264 em MP4 vem
+        // primeiro (é o que o VLC abre com mais facilidade e tem a maior taxa);
+        // acima disso o YouTube só oferece VP9/AV1, e vale o melhor disponível.
+        String h264 = maxHeight <= 1080
+                ? "bv*[height<=" + maxHeight + "][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/" : "";
+        return h264
+                + "bv*[height<=" + maxHeight + "][ext=mp4]+ba[ext=m4a]"
+                + "/bv*[height<=" + maxHeight + "]+ba"
+                + "/b[height<=" + maxHeight + "][ext=mp4]/b[height<=" + maxHeight + "]/b";
     }
 
     /**
@@ -427,8 +438,10 @@ public final class YtDlpStreamResolver implements StreamResolver {
 
     private ResolvedStream resolveRemote(Video video, int maxHeight, String key, boolean compatible,
                                          BooleanSupplier cancelled, AccessPlan plan) {
-        // Prioriza um único arquivo MP4 progressivo (áudio + vídeo): abre muito
-        // mais rápido do que baixar vídeo e áudio em conexões separadas.
+        // Perfil padrão: DASH na maior qualidade (o arquivo único progressivo,
+        // que no YouTube para em 720p/360p, só entra se não houver faixas
+        // separadas). O relay espera só os primeiros bytes de cada faixa: o
+        // vídeo começa a tocar sem esperar o download.
         String format = formatSelector(maxHeight, compatible);
         String altFormat = alternateSelector(maxHeight, compatible);
         long startedAt = System.nanoTime();

@@ -102,7 +102,8 @@ final class RelayTrack implements AutoCloseable {
     /** Cabeçalhos HTTP repetidos em cada pedido ao servidor de vídeo (User-Agent do cliente do yt-dlp etc.). */
     private final Map<String, String> headers;
     private final Path file;
-    private final TrackRecovery recovery;
+    /** Quem pede endereços novos se o link expirar no meio da reprodução (trocável: o show assume o relay da prévia). */
+    private volatile TrackRecovery recovery;
     private final Object lock = new Object();
 
     // Estado protegido por lock.
@@ -247,6 +248,15 @@ final class RelayTrack implements AutoCloseable {
         synchronized (lock) {
             return error;
         }
+    }
+
+    /**
+     * Troca quem pede endereços novos quando o link expira no meio da
+     * reprodução. A faixa é a mesma (mesmo buffer, mesmo download): só muda o
+     * dono — o show assume o relay que a prévia abriu.
+     */
+    void setRecovery(TrackRecovery recovery) {
+        this.recovery = recovery;
     }
 
     /** Texto curto para os logs: "vídeo 640 KB/12,3 MB" etc. */

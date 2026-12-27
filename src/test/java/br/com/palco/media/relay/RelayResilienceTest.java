@@ -342,6 +342,40 @@ class RelayResilienceTest {
         session.close();
     }
 
+    @Test
+    void sessaoAdotadaPassaAUsarORecoveryDeQuemAdotou() throws Exception {
+        // 4 MB: com o limite de leitura adiantada (256 KB) o upstream fica
+        // bloqueado no meio do envio, então o 403 armado abaixo pega a conexão
+        // ainda viva (com 400 KB o arquivo inteiro já teria ido para o socket).
+        byte[] data = bytes(4_000_000, 11);
+        Upstream antigo = upstream(data);
+        Upstream novo = upstream(data);
+        AtomicInteger antigos = new AtomicInteger();
+        AtomicInteger novos = new AtomicInteger();
+        TrackRecovery recoveryAntigo = () -> {
+            antigos.incrementAndGet();
+            return null;
+        };
+        TrackRecovery recoveryNovo = () -> {
+            novos.incrementAndGet();
+            return new ResolvedStream(novo.url(), null, null, "teste", data.length);
+        };
+
+        RelaySession session = relay.open(remoteWith(antigo.url(), null, null, null, data.length, null), recoveryAntigo);
+        assertTrue(session.awaitReady(3_000));
+        // O show assume a sessão que a prévia abriu: mesma sessão, mesmo buffer, outro dono.
+        session.adoptRecovery(recoveryNovo);
+        antigo.refuseAfterBytes = 50_000; // o link "expira" no meio da reprodução
+
+        Response r = get(session.videoUrl(), "bytes=0-");
+        assertEquals(206, r.status);
+        assertArrayEquals(data, r.body, "a sessão adotada continua do ponto onde parou, com endereços novos");
+        assertEquals(0, antigos.get(), "o dono antigo do relay não é mais consultado");
+        assertEquals(1, novos.get(), "quem adotou passa a pedir os endereços novos");
+        assertNull(session.error());
+        session.close();
+    }
+
     // ------------------------------------------------------------------ item 6
 
     @Test

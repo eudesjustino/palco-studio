@@ -152,6 +152,19 @@ public final class RelaySession implements AutoCloseable {
         Thread.ofVirtual().name("palco-relay-close-" + id).start(this::close);
     }
 
+    /**
+     * Passa a sessão para outro dono sem fechá-la: quem pede endereços novos
+     * (link expirado no meio da reprodução) passa a ser o {@code recovery}
+     * informado. Usado quando o show assume o stream que a prévia já está
+     * tocando — mesma sessão do relay, mesmo buffer, nenhum download novo.
+     */
+    public void adoptRecovery(TrackRecovery recovery) {
+        video.setRecovery(recovery);
+        if (audio != null) {
+            audio.setRecovery(recovery);
+        }
+    }
+
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
