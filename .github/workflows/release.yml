@@ -31,6 +31,8 @@ env:
   YTDLP_WINDOWS: https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
   YTDLP_LINUX: https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
   FFMPEG_WINDOWS: https://github.com/GyanD/codexffmpeg/releases/download/7.1/ffmpeg-7.1-essentials_build.zip
+  # libmpv para o Windows: pacote mpv-dev (LGPL) do zhongfly/mpv-winbuild; a última versão é consultada na API do GitHub.
+  MPV_WINBUILD_RELEASE: https://api.github.com/repos/zhongfly/mpv-winbuild/releases/latest
 
 jobs:
   prepare_release:
@@ -84,7 +86,7 @@ jobs:
       - name: Compilar o aplicativo (JavaFX win)
         run: mvn -B -ntp -DskipTests clean package -Pwindows-x86_64
 
-      - name: Baixar JRE 21, VLC, yt-dlp e ffmpeg
+      - name: Baixar JRE 21, VLC, yt-dlp, ffmpeg e libmpv
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -149,6 +151,24 @@ jobs:
           if (-not $ff) { throw 'ffmpeg.exe não encontrado no ZIP baixado' }
           Copy-Item $ff.FullName "$stage\bin\ffmpeg.exe"
 
+          # libmpv = motor de produção do Palco (o VLC portátil continua no pacote como reserva).
+          # O pacote mpv-dev traz libmpv-2.dll (todas as dependências embutidas) e os cabeçalhos;
+          # o app procura a DLL em <pasta do app>\bin (MpvNative).
+          Write-Host '== libmpv (libmpv-2.dll — mpv-dev LGPL do zhongfly/mpv-winbuild)'
+          $headers = @{ 'User-Agent' = 'palco-studio-release'; 'Accept' = 'application/vnd.github+json' }
+          if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
+          $rel = Invoke-RestMethod -Uri $env:MPV_WINBUILD_RELEASE -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match '^mpv-dev-lgpl-x86_64-\d[^/]*\.7z$' } | Select-Object -First 1
+          if (-not $asset) { throw 'mpv-dev-lgpl-x86_64 não encontrado na última versão do zhongfly/mpv-winbuild' }
+          Write-Host "  versão $($rel.tag_name): $($asset.name)"
+          Get-File $asset.browser_download_url "$tmp\mpv-dev.7z"
+          7z x "$tmp\mpv-dev.7z" "-o$tmp\mpv" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'falha ao extrair o mpv-dev' }
+          $mpvDll = Get-ChildItem "$tmp\mpv" -Recurse -Filter 'libmpv-2.dll' | Select-Object -First 1
+          if (-not $mpvDll) { throw 'libmpv-2.dll não encontrado no pacote mpv-dev' }
+          Copy-Item $mpvDll.FullName "$stage\bin\libmpv-2.dll"
+          Write-Host ("  bin\libmpv-2.dll: {0:N0} bytes" -f (Get-Item "$stage\bin\libmpv-2.dll").Length)
+
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -190,8 +210,8 @@ jobs:
           $zip = Get-Item dist\PalcoStudio-Windows-x64.zip
           Write-Host ("ZIP: {0} ({1:N0} bytes)" -f $zip.Name, $zip.Length)
 
-          # Conferência: o ZIP precisa ter o exe, o jar, o runtime, o VLC e o yt-dlp.
-          7z l dist\PalcoStudio-Windows-x64.zip | Select-String 'Palco Studio.exe|palco-studio-.*\.jar|runtime\\bin\\javaw.exe|vlc\\libvlc.dll|bin\\yt-dlp.exe|bin\\ffmpeg.exe|plugin\\manifest.json'
+          # Conferência: o ZIP precisa ter o exe, o jar, o runtime, o VLC, o yt-dlp, o ffmpeg e a libmpv.
+          7z l dist\PalcoStudio-Windows-x64.zip | Select-String 'Palco Studio.exe|palco-studio-.*\.jar|runtime\\bin\\javaw.exe|vlc\\libvlc.dll|bin\\yt-dlp.exe|bin\\ffmpeg.exe|bin\\libmpv-2\.dll|plugin\\manifest.json'
 
       - uses: actions/upload-artifact@v4
         with:

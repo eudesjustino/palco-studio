@@ -27,6 +27,14 @@ jobs:
           java-version: '21'
           cache: maven
 
+      # libmpv = motor de produção do Palco; ffmpeg gera as mídias de teste do
+      # motor. Sem eles os testes do motor libmpv são pulados (Assumptions).
+      - name: Instalar libmpv e ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmpv2 ffmpeg
+          ldconfig -p | grep -i libmpv || true
+
       - name: Compilar e rodar os testes
         run: mvn -B -ntp test
 
