@@ -2,11 +2,13 @@ package br.com.palco.ytdlp;
 
 import br.com.palco.core.AppPaths;
 import br.com.palco.core.Diag;
+import br.com.palco.core.Net;
 import br.com.palco.core.AppSettings;
 import br.com.palco.core.ProcessResult;
 import br.com.palco.core.ProcessRunner;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -284,11 +286,16 @@ public final class YtDlp {
 
     /** Versão do QuickJS (quickjs-ng) usada quando não há runtime de JavaScript instalado. */
     static final String QUICKJS_VERSION = "v0.19.0";
-    static final String QUICKJS_BASE =
-            "https://github.com/quickjs-ng/quickjs/releases/download/" + QUICKJS_VERSION + "/";
+    static final String QUICKJS_DOWNLOAD = "https://github.com/quickjs-ng/quickjs/releases/download/";
+    static final String QUICKJS_BASE = QUICKJS_DOWNLOAD + QUICKJS_VERSION + "/";
+
+    /** Versão do QuickJS (quickjs-ng) que vem embutida no aplicativo (ex.: {@code v0.19.0}). */
+    public static String bundledQuickJsVersion() {
+        return QUICKJS_VERSION;
+    }
 
     /** Nome do arquivo do QuickJS para o sistema operacional e a arquitetura dados. */
-    static String quickJsAsset(String osName, String osArch) {
+    public static String quickJsAsset(String osName, String osArch) {
         String os = osName == null ? "" : osName.toLowerCase(Locale.ROOT);
         String arch = osArch == null ? "" : osArch.toLowerCase(Locale.ROOT);
         boolean arm = arch.contains("aarch64") || arch.contains("arm64");
@@ -306,18 +313,50 @@ public final class YtDlp {
     }
 
     /**
-     * Baixa o QuickJS (quickjs-ng, ~2 MB) para {@code <pasta do app>/bin/qjs[.exe]}
-     * (ou para a pasta de dados, se a do app não for gravável) quando não há
-     * runtime de JavaScript instalado. O YouTube exige um runtime de JS para
-     * liberar todos os formatos de vídeo; sem ele o yt-dlp só devolve storyboards
-     * e o erro é "Requested format is not available".
+     * Instala o QuickJS (quickjs-ng, ~2 MB) em {@code <pasta do app>/bin/qjs[.exe]}
+     * (ou na pasta de dados, se a do app não for gravável) quando não há runtime de
+     * JavaScript instalado. O YouTube exige um runtime de JS para liberar todos os
+     * formatos de vídeo; sem ele o yt-dlp só devolve storyboards e o erro é
+     * "Requested format is not available".
+     *
+     * <p>O binário já vem embutido no aplicativo ({@code /qjs/<asset>} no jar) para
+     * Windows x64, Linux x64 e Linux arm64, então a instalação é feita sem internet.
+     * Se o recurso não existir para esta plataforma (macOS, por exemplo) ou não
+     * executar, o app baixa o mesmo arquivo do GitHub.</p>
      */
     private String provisionQuickJs() {
         String asset = quickJsAsset(System.getProperty("os.name"), System.getProperty("os.arch"));
         if (asset == null) {
             return null;
         }
+        Path dir = quickJsDir();
+        if (dir == null) {
+            return null;
+        }
         String name = isWindows() ? "qjs.exe" : "qjs";
+        Path target = dir.resolve(name);
+        Path tmp = dir.resolve(name + ".new");
+        String bundled = extractBundledQuickJs(asset, target, tmp);
+        if (bundled != null) {
+            return bundled;
+        }
+        try {
+            return downloadQuickJs(QUICKJS_VERSION, asset, target, tmp, null);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            Diag.log("ytdlp", "QuickJS: download interrompido");
+            return null;
+        } catch (IOException | RuntimeException e) {
+            Diag.log("ytdlp", "QuickJS: não foi possível baixar (" + e + ")");
+            return null;
+        }
+    }
+
+    /**
+     * Pasta gravável onde o QuickJS é instalado: {@code <pasta do app>/bin} ou, se
+     * não for gravável, {@code <pasta de dados>/bin}. {@code null} se nenhuma servir.
+     */
+    private Path quickJsDir() {
         Path dir = paths.appHome().resolve("bin");
         try {
             Files.createDirectories(dir);
@@ -340,38 +379,151 @@ public final class YtDlp {
                 return null;
             }
         }
+        return dir;
+    }
+
+    /**
+     * Extrai o QuickJS que já vem embutido no aplicativo ({@code /qjs/<asset>} no jar)
+     * para {@code bin/qjs[.exe]}, sem precisar de internet. Devolve o caminho instalado
+     * ou {@code null} se não houver recurso para esta plataforma ou se ele não
+     * executar (nesse caso o chamador baixa do GitHub).
+     */
+    public Path installBundledQuickJs() {
+        String asset = quickJsAsset(System.getProperty("os.name"), System.getProperty("os.arch"));
+        if (asset == null) {
+            return null;
+        }
+        Path dir = quickJsDir();
+        if (dir == null) {
+            return null;
+        }
+        String name = isWindows() ? "qjs.exe" : "qjs";
+        String installed = extractBundledQuickJs(asset, dir.resolve(name), dir.resolve(name + ".new"));
+        if (installed == null) {
+            return null;
+        }
+        refreshJsRuntimes();
+        return Path.of(installed);
+    }
+
+    /**
+     * Baixa e instala o QuickJS da tag indicada (ex.: {@code v0.19.0}) do quickjs-ng,
+     * com novas tentativas automáticas, validando o executável antes de substituir o
+     * atual. Devolve o caminho instalado.
+     */
+    public Path installQuickJs(String tag) throws IOException, InterruptedException {
+        String asset = quickJsAsset(System.getProperty("os.name"), System.getProperty("os.arch"));
+        if (asset == null) {
+            throw new IOException("Não há QuickJS para este sistema (" + System.getProperty("os.name") + " "
+                    + System.getProperty("os.arch") + ").");
+        }
+        Path dir = quickJsDir();
+        if (dir == null) {
+            throw new IOException("Sem permissão para gravar o QuickJS em " + paths.appHome().resolve("bin") + ".");
+        }
+        String name = isWindows() ? "qjs.exe" : "qjs";
         Path target = dir.resolve(name);
         Path tmp = dir.resolve(name + ".new");
+        String installed = downloadQuickJs(tag, asset, target, tmp, null);
+        refreshJsRuntimes();
+        return Path.of(installed);
+    }
+
+    /**
+     * Baixa o QuickJS da tag indicada (ex.: {@code v0.19.0}) do quickjs-ng e instala em
+     * {@code target}. Cada tentativa apaga o arquivo parcial e baixa de novo; só depois
+     * de esgotar as tentativas a falha é lançada.
+     */
+    private String downloadQuickJs(String version, String asset, Path target, Path tmp, java.util.function.Consumer<String> onRetry)
+            throws IOException, InterruptedException {
+        Diag.log("ytdlp", "Baixando QuickJS " + version + " (" + asset + ") para " + target);
+        HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(15))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+        HttpRequest request = HttpRequest.newBuilder(URI.create(QUICKJS_DOWNLOAD + version + "/" + asset))
+                .timeout(Duration.ofMinutes(2))
+                .header("User-Agent", "PalcoStudio")
+                .GET()
+                .build();
+        String installed;
         try {
-            Files.deleteIfExists(tmp);
-            Diag.log("ytdlp", "Nenhum runtime de JavaScript encontrado; baixando QuickJS " + QUICKJS_VERSION
-                    + " (" + asset + ") para " + target);
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(15))
-                    .followRedirects(HttpClient.Redirect.NORMAL)
-                    .build();
-            HttpRequest request = HttpRequest.newBuilder(URI.create(QUICKJS_BASE + asset))
-                    .timeout(Duration.ofMinutes(2))
-                    .header("User-Agent", "PalcoStudio")
-                    .GET()
-                    .build();
-            HttpResponse<Path> response = client.send(request, HttpResponse.BodyHandlers.ofFile(tmp));
-            if (response.statusCode() != 200) {
+            installed = Net.retry("baixar QuickJS " + version + " (" + asset + ")", onRetry, () -> {
                 Files.deleteIfExists(tmp);
-                Diag.log("ytdlp", "QuickJS: o GitHub respondeu " + response.statusCode() + " ao baixar " + asset);
+                HttpResponse<Path> response = client.send(request, HttpResponse.BodyHandlers.ofFile(tmp));
+                int code = response.statusCode();
+                if (code != 200) {
+                    Files.deleteIfExists(tmp);
+                    Diag.log("ytdlp", "QuickJS: o GitHub respondeu " + code + " ao baixar " + asset);
+                    if (Net.isTransient(code)) {
+                        throw new IOException("o GitHub respondeu HTTP " + code);
+                    }
+                    throw new Net.PermanentException("O GitHub respondeu " + code + " ao baixar o QuickJS " + version + ".");
+                }
+                long size = Files.size(tmp);
+                if (size < 200_000) {
+                    Files.deleteIfExists(tmp);
+                    Diag.log("ytdlp", "QuickJS: o arquivo baixado parece incompleto (" + size + " bytes)");
+                    throw new IOException("o arquivo do QuickJS chegou incompleto (" + size + " bytes)");
+                }
+                String result = finishQuickJs(tmp, target, "baixado");
+                if (result == null) {
+                    throw new IOException("o QuickJS baixado não executou corretamente");
+                }
+                return result;
+            });
+        } catch (IOException | RuntimeException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
+            Diag.log("ytdlp", "QuickJS: não foi possível baixar " + version + " (" + e.getMessage() + ")");
+            throw new IOException("Não foi possível baixar o QuickJS " + version + " do GitHub: " + e.getMessage(), e);
+        }
+        return installed;
+    }
+
+    private String extractBundledQuickJs(String asset, Path target, Path tmp) {
+        try (InputStream in = YtDlp.class.getResourceAsStream("/qjs/" + asset)) {
+            if (in == null) {
                 return null;
             }
+            Diag.log("ytdlp", "QuickJS embutido no aplicativo (" + asset + "): instalando em " + target);
+            Files.deleteIfExists(tmp);
+            Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
             if (Files.size(tmp) < 200_000) {
                 Files.deleteIfExists(tmp);
-                Diag.log("ytdlp", "QuickJS: o arquivo baixado parece incompleto");
+                Diag.log("ytdlp", "QuickJS: o recurso embutido parece incompleto");
                 return null;
             }
+            String installed = finishQuickJs(tmp, target, "embutido");
+            if (installed == null) {
+                Diag.log("ytdlp", "QuickJS: o recurso embutido não executou; tentando baixar do GitHub");
+            }
+            return installed;
+        } catch (IOException | RuntimeException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
+            Diag.log("ytdlp", "QuickJS: não foi possível extrair o recurso embutido (" + e + ")");
+            return null;
+        }
+    }
+
+    /**
+     * Confere o binário em {@code tmp} ({@code --version}), move-o para {@code target}
+     * (atômico quando possível) e devolve o caminho absoluto, ou {@code null} se o
+     * binário não executar.
+     */
+    private String finishQuickJs(Path tmp, Path target, String origem) {
+        try {
             tmp.toFile().setExecutable(true, false);
             ProcessResult check = runner.run(List.of(tmp.toAbsolutePath().toString(), "--version"),
                     Duration.ofSeconds(10));
             if (!check.ok()) {
                 Files.deleteIfExists(tmp);
-                Diag.log("ytdlp", "QuickJS: o arquivo baixado não executou (--version)");
+                Diag.log("ytdlp", "QuickJS: o arquivo " + origem + " não executou (--version)");
                 return null;
             }
             try {
@@ -390,9 +542,56 @@ public final class YtDlp {
                 Files.deleteIfExists(tmp);
             } catch (IOException ignored) {
             }
-            Diag.log("ytdlp", "QuickJS: não foi possível baixar (" + e + ")");
+            Diag.log("ytdlp", "QuickJS: falha ao instalar o arquivo " + origem + " (" + e + ")");
             return null;
         }
+    }
+
+    /** Caminho do QuickJS em uso (o do app, o baixado ou o do sistema), ou {@code null} se não houver. */
+    public Path quickJsPath() {
+        for (String candidate : runtimeCandidates("quickjs")) {
+            Path path = Path.of(candidate);
+            if (!Files.isRegularFile(path)) {
+                continue;
+            }
+            try {
+                ProcessResult result = runner.run(List.of(candidate, "--version"), Duration.ofSeconds(5));
+                if (result.ok()) {
+                    return path.toAbsolutePath();
+                }
+            } catch (IOException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Versão do QuickJS instalado (ex.: {@code 0.19.0}), ou texto vazio se não houver. */
+    public String quickJsVersion() {
+        Path path = quickJsPath();
+        if (path == null) {
+            return "";
+        }
+        try {
+            ProcessResult result = runner.run(List.of(path.toString(), "--version"), Duration.ofSeconds(5));
+            if (result.ok()) {
+                return result.stdout().trim().lines().findFirst().orElse("").replaceFirst("^v", "");
+            }
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        return "";
+    }
+
+    /** Refaz a detecção dos runtimes de JavaScript (depois de instalar ou atualizar o QuickJS). */
+    public void refreshJsRuntimes() {
+        jsRuntimes = null;
+        jsRuntimeDetectionStarted.set(false);
+        startJsRuntimeDetection();
     }
 
     /**

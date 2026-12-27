@@ -26,6 +26,12 @@ public class AppSettings {
     // Prévia do operador
     public int previewVolume = 60;
 
+    // Fade-out (Administração → Fade-out)
+    /** Duração (ms) do fade-out no fim de cada vídeo; 0 desliga. */
+    public int fadeOutMs = 1500;
+    /** Duração (ms) do fade ao clicar em "Encerrar show"; 0 fecha na hora. */
+    public int showStopFadeMs = 700;
+
     // Reprodução / busca
     public int maxHeight = 1080;
     public int searchLimit = 20;
@@ -56,6 +62,8 @@ public class AppSettings {
         showScreen = Math.max(0, showScreen);
         showVolume = clamp(showVolume, 0, 100);
         previewVolume = clamp(previewVolume, 0, 100);
+        fadeOutMs = clamp(fadeOutMs, 0, 10_000);
+        showStopFadeMs = clamp(showStopFadeMs, 0, 5_000);
         searchLimit = clamp(searchLimit, 4, 50);
         if (maxHeight != 720 && maxHeight != 1080 && maxHeight != 1440 && maxHeight != 2160) {
             maxHeight = 1080;
@@ -79,6 +87,8 @@ public class AppSettings {
         c.autoAdvance = autoAdvance;
         c.showMirrorFrameExact = showMirrorFrameExact;
         c.previewVolume = previewVolume;
+        c.fadeOutMs = fadeOutMs;
+        c.showStopFadeMs = showStopFadeMs;
         c.maxHeight = maxHeight;
         c.searchLimit = searchLimit;
         c.pluginEnabled = pluginEnabled;

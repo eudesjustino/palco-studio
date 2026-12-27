@@ -1,6 +1,7 @@
 package br.com.palco.search;
 
 import br.com.palco.domain.Video;
+import br.com.palco.core.Net;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -197,7 +198,7 @@ public final class InnerTubeSearchProvider implements SearchProvider {
                 .header("Referer", "https://www.youtube.com/")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8))
                 .build();
-        HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        HttpResponse<String> response = Net.send(http, request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         if (response.statusCode() != 200) {
             throw new IOException("HTTP " + response.statusCode() + " na busca do YouTube");
         }

@@ -2,8 +2,9 @@ PALCO STUDIO 1.0.0 - LINUX x64
 ===============================
 Requisitos: Java 21 no PATH (ou JAVA_HOME), VLC 3 instalado no sistema
 (libvlc + plugins) para reproducao de video e yt-dlp embutido em
-bin/yt-dlp. O QuickJS (runtime de JavaScript exigido pelo YouTube) o app
-baixa sozinho para bin/qjs na primeira vez que precisa.
+bin/yt-dlp. O QuickJS (runtime de JavaScript exigido pelo YouTube) ja vem
+embutido no aplicativo e e instalado em bin/qjs na primeira execucao, sem
+internet (so baixa do GitHub se o embutido nao rodar neste computador).
 
 Executar:  ./iniciar-palco-studio.sh
 Opcoes:    PALCO_JAVA_OPTS="-Dpalco.dataDir=/tmp/palco-dados" ./iniciar-palco-studio.sh
@@ -38,8 +39,11 @@ faz hoje:
   janela do operador e voltar ao talao.
 - Administracao: monitores, comportamento do show (inclui "Ao vivo quadro a
   quadro", ligado por padrao), qualidade, volume, resultados por pagina, plugin
-  do navegador, yt-dlp (versao/atualizar), cookies do navegador, pasta de
-  downloads (com subpasta do dia).
+  do navegador, yt-dlp (versao/atualizar), gerenciador de binarios (yt-dlp,
+  QuickJS e ffmpeg: pasta, versao, "Atualizar" para a ultima ou "Versoes..."
+  para escolher uma versao publicada), fade-out (fim dos videos e encerramento
+  do show, em ms; 0 desliga), cookies do navegador, pasta de downloads (com
+  subpasta do dia).
 - Creditos: link no rodape (IASD - Igreja Adventista do Setimo Dia, Autor: Eudes
   Justino, e-mail eudesjustino@gmail.com, versao do app).
 - Reproducao: VLC (vlcj) embutido; tocar na previa ou no show e sempre online
@@ -64,17 +68,32 @@ faz hoje:
   anterior; pre-resolucao do 1o item da fila e ao passar o mouse; log em
   logs/palco.log com tempos e vigia de interface ("[ui] Interface travada ha
   N ms").
-- Fade-out no fim de todo video: nos ultimos 1,5 s o som e a imagem caem ate
-  zero (previa, talao, aba Ao vivo e espelho) e o quadro final fica preto;
-  clipes curtos usam um fade proporcional (no maximo a metade do video). O
-  botao "Encerrar show" tambem faz fade (0,7 s) antes de fechar o talao.
-- Runtime de JavaScript (QuickJS): o app baixa o QuickJS sozinho (~2 MB, do
-  GitHub do quickjs-ng) para bin/qjs na primeira vez que precisa e o usa
+- Fade-out no fim de todo video: por padrao nos ultimos 1,5 s o som e a imagem
+  caem ate zero (previa, talao, aba Ao vivo e espelho) e o quadro final fica
+  preto; clipes curtos usam um fade proporcional (no maximo a metade do video).
+  O botao "Encerrar show" tambem faz fade (0,7 s) antes de fechar o talao. Os
+  dois tempos sao configuraveis em Administracao > Fade-out ("Fade no fim do
+  video (ms)" e "Fade ao encerrar o show (ms)").
+- Runtime de JavaScript (QuickJS): o QuickJS ja vem embutido no aplicativo e e
+  instalado em bin/qjs na primeira execucao, sem internet (o log mostra
+  "QuickJS embutido no aplicativo ..." e "QuickJS instalado em ..."), e usado
   automaticamente (--js-runtimes quickjs:<caminho>); Deno, Node.js ou Bun
-  instalados tambem sao aproveitados, antes do download. Se aparecer
-  "Requested format is not available", atualize o yt-dlp em Administracao e
-  reabra o app (o log mostra "QuickJS instalado em ..." e "Runtime de
-  JavaScript para o YouTube: quickjs:...").
+  instalados tambem sao aproveitados, antes dele. So se o embutido nao rodar
+  neste computador o app baixa o QuickJS do GitHub (~2 MB). Se aparecer
+  "Requested format is not available", use Administracao > Gerenciar
+  binarios... > Atualizar (ou escolha uma versao em Versoes...) e reabra o app.
+- Binarios do aplicativo: Administracao > "Gerenciar binarios..." abre um
+  quadro com yt-dlp, QuickJS e ffmpeg (pasta e versao de cada um): "Atualizar"
+  (ou "Instalar") baixa a ultima versao publicada, "Versoes..." lista as
+  versoes disponiveis (a primeira e a ultima) para escolher e "Instalar
+  versao", e "Abrir pasta" mostra o arquivo. A pasta e a versao sao relidas
+  sozinhas ao abrir o quadro e depois de cada acao. O ffmpeg (opcional para
+  tocar; necessario para baixar em 1080p/4K) pode ser instalado ou atualizado
+  por ai: no Linux o pacote vem dos builds do BtbN (~60 MB, precisa do comando
+  tar com suporte a xz). Toda acao de rede do app (binarios, buscas,
+  miniaturas, plugin) tem ate 3 tentativas automaticas (espera de 0,5 s, 1,5 s
+  e 3 s) e so depois mostra o erro; o log registra cada tentativa com a tag
+  "[net]".
 - Download com yt-dlp + ffmpeg ate 1080p, com porcentagem e cancelar; cookies do
   navegador padrao usados sozinhos quando o YouTube pede verificacao.
 - Miniaturas com limpeza automatica (14 dias / 800 imagens / 60 MB); tela de

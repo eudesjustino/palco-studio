@@ -28,6 +28,28 @@ class SettingsStoreTest {
         assertEquals(20, s.searchLimit);
         assertEquals(1080, s.maxHeight);
         assertEquals(60, s.previewVolume);
+        assertEquals(1500, s.fadeOutMs);
+        assertEquals(700, s.showStopFadeMs);
+    }
+
+    @Test
+    void fadeOutConfiguravelNaAdministracao() {
+        AppSettings s = new AppSettings();
+        s.fadeOutMs = 3000;
+        s.showStopFadeMs = 400;
+        AppSettings c = s.copy();
+        assertEquals(3000, c.fadeOutMs);
+        assertEquals(400, c.showStopFadeMs);
+
+        // Fora da faixa: 0 desliga; o máximo é 10 s (fim) e 5 s (encerrar show).
+        s.fadeOutMs = -10;
+        s.showStopFadeMs = 99_999;
+        s.validate();
+        assertEquals(0, s.fadeOutMs);
+        assertEquals(5_000, s.showStopFadeMs);
+        s.fadeOutMs = 99_999;
+        s.validate();
+        assertEquals(10_000, s.fadeOutMs);
     }
 
     @Test

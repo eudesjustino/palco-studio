@@ -359,14 +359,14 @@ public final class PlayerSession {
      * desce o volume é {@link #runFade()}, em passos de 40 ms lendo a posição.
      */
     private void updateFade(long newTime) {
-        if (silent || released || fading || manualFade || FadeOut.DEFAULT_MILLIS <= 0) {
+        if (silent || released || fading || manualFade || FadeOut.defaultMillis() <= 0) {
             return;
         }
         long len = lengthMillis;
         if (len <= 0) {
             return;
         }
-        long span = FadeOut.span(len, FadeOut.DEFAULT_MILLIS);
+        long span = FadeOut.span(len, FadeOut.defaultMillis());
         if (newTime >= len - span - 250 && newTime < len) {
             fading = true;
             br.com.palco.core.Diag.log("play", "Fade-out do fim (" + name + "): volume e imagem caem nos últimos " + span + " ms");
@@ -395,7 +395,7 @@ public final class PlayerSession {
                 } else {
                     t = lastT;
                 }
-                double f = FadeOut.factor(t, len, FadeOut.DEFAULT_MILLIS);
+                double f = FadeOut.factor(t, len, FadeOut.defaultMillis());
                 if (Math.abs(f - fadeFactor) >= 0.005) {
                     fadeFactor = f;
                     applyAudio();
@@ -406,7 +406,7 @@ public final class PlayerSession {
                     br.com.palco.core.Diag.log("play", "Fade-out concluído (" + name + "): volume " + desiredVolume + " -> 0");
                     break;
                 }
-                long span = FadeOut.span(len, FadeOut.DEFAULT_MILLIS);
+                long span = FadeOut.span(len, FadeOut.defaultMillis());
                 if (f >= 1.0 && t < len - span - 250) {
                     fading = false;
                     break;

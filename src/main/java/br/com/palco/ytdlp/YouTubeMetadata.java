@@ -2,6 +2,7 @@ package br.com.palco.ytdlp;
 
 import br.com.palco.core.ProcessResult;
 import br.com.palco.domain.Video;
+import br.com.palco.core.Net;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -51,7 +52,7 @@ public final class YouTubeMetadata {
                     .header("Accept", "application/json")
                     .GET()
                     .build();
-            HttpResponse<String> response = HTTP.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<String> response = Net.send(HTTP, request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             if (response.statusCode() == 200) {
                 JsonNode root = mapper.readTree(response.body());
                 String title = root.path("title").asText("").trim();

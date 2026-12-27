@@ -12,7 +12,23 @@ public final class FadeOut {
     /** Duração padrão do fade (ms); pode ser trocada com -Dpalco.fadeOutMs=N. */
     public static final long DEFAULT_MILLIS = Math.max(0L, Long.getLong("palco.fadeOutMs", 1500L));
 
+    /**
+     * Duração em uso (ms), definida na Administração ("Fade-out no fim dos
+     * vídeos"). 0 desliga o fade. Vale para o próximo fade calculado.
+     */
+    private static volatile long defaultMillis = DEFAULT_MILLIS;
+
     private FadeOut() {
+    }
+
+    /** Duração atual do fade-out do fim dos vídeos, em milissegundos (0 desliga). */
+    public static long defaultMillis() {
+        return defaultMillis;
+    }
+
+    /** Troca a duração do fade-out (Administração); 0 desliga; máximo 10 s. */
+    public static void setDefaultMillis(long millis) {
+        defaultMillis = Math.max(0L, Math.min(10_000L, millis));
     }
 
     /**

@@ -3,6 +3,7 @@ package br.com.palco.ui;
 import br.com.palco.AppContext;
 import br.com.palco.core.AppSettings;
 import br.com.palco.domain.ScreenOption;
+import br.com.palco.tools.BinaryManager;
 import br.com.palco.ytdlp.YtDlpUpdater;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
@@ -49,6 +50,8 @@ public final class AdminView extends VBox {
     private final Slider showVolume = new Slider(0, 100, 80);
     private final Label showVolumeValue = new Label("80%");
     private final Spinner<Integer> searchLimit = new Spinner<>();
+    private final Spinner<Integer> fadeOutMs = new Spinner<>();
+    private final Spinner<Integer> showStopFadeMs = new Spinner<>();
     private final TextField ytDlpPath = new TextField();
     private final TextField cookiesBrowser = new TextField();
     private final TextField cookiesFile = new TextField();
@@ -61,6 +64,10 @@ public final class AdminView extends VBox {
     private final Button ytDlpCheck = Ui.button("Verificar", "refresh", "btn", "btn-ghost", "btn-compact");
     private final Button ytDlpUpdate = Ui.button("Atualizar yt-dlp", "download", "btn", "btn-soft", "btn-compact");
     private final YtDlpUpdater ytDlpUpdater;
+    private final BinaryManager binaries;
+    private final Label ytDlpSummary = new Label("—");
+    private final Label quickJsSummary = new Label("—");
+    private final Label ffmpegSummary = new Label("—");
     private final Label vlcStatus = new Label();
     private final Label dataDirLabel = new Label();
 
@@ -72,6 +79,7 @@ public final class AdminView extends VBox {
         this.ctx = ctx;
         this.host = host;
         this.ytDlpUpdater = new YtDlpUpdater(ctx.paths, ctx::settings);
+        this.binaries = new BinaryManager(ctx.paths, ctx::settings, ctx.ytDlp);
         setSpacing(14);
         setPadding(new Insets(22, 30, 12, 30));
 
@@ -83,7 +91,9 @@ public final class AdminView extends VBox {
         content.getChildren().addAll(
                 buildScreensPanel(),
                 buildShowPanel(),
+                buildFadePanel(),
                 buildPluginPanel(),
+                buildBinariesPanel(),
                 buildDependenciesPanel(),
                 buildFooter()
         );
@@ -133,6 +143,14 @@ public final class AdminView extends VBox {
         searchLimit.setValueFactory(new SpinnerValueFactory.IntegerSpinnerValueFactory(4, 50, 20, 1));
         searchLimit.setEditable(false);
         searchLimit.getStyleClass().add("palco-spinner");
+        fadeOutMs.setValueFactory(new SpinnerValueFactory.IntegerSpinnerValueFactory(0, 10_000, 1500, 100));
+        fadeOutMs.setEditable(false);
+        fadeOutMs.getStyleClass().add("palco-spinner");
+        fadeOutMs.setPrefWidth(130);
+        showStopFadeMs.setValueFactory(new SpinnerValueFactory.IntegerSpinnerValueFactory(0, 5_000, 700, 100));
+        showStopFadeMs.setEditable(false);
+        showStopFadeMs.getStyleClass().add("palco-spinner");
+        showStopFadeMs.setPrefWidth(130);
         pluginPort.setPrefWidth(96);
         pluginPort.setMinWidth(96);
         pluginPort.setMaxWidth(96);
@@ -283,6 +301,24 @@ public final class AdminView extends VBox {
         return panel;
     }
 
+    private VBox buildFadePanel() {
+        VBox panel = panel("Fade-out (fim dos vídeos e encerramento do show)",
+                "Nos últimos instantes de cada vídeo o som e a imagem caem suavemente até zero e o quadro "
+                        + "final fica preto — na prévia, na tela do show e na aba Ao vivo. O botão "
+                        + "“Encerrar show” também escurece antes de fechar o telão.");
+        panel.getChildren().addAll(
+                settingRow("Fade no fim do vídeo (ms)",
+                        "Duração do fade-out nos últimos instantes de cada vídeo, em milissegundos "
+                                + "(0 desliga o fade). Padrão: 1500 (1,5 s). Clipes curtos usam no máximo "
+                                + "a metade do vídeo.", fadeOutMs),
+                settingRow("Fade ao encerrar o show (ms)",
+                        "Duração do fade quando você clica em “Encerrar show”, em milissegundos "
+                                + "(0 fecha na hora). Padrão: 700 (0,7 s). O Esc continua sem fechar o show.",
+                        showStopFadeMs)
+        );
+        return panel;
+    }
+
     private VBox buildPluginPanel() {
         VBox panel = panel("Plugin do navegador (extensão do Chrome/Edge)",
                 "Adicione vídeos do YouTube à fila enquanto navega: na página do vídeo aparece o botão "
@@ -329,6 +365,68 @@ public final class AdminView extends VBox {
         return ctx.paths.appHome().resolve("plugin");
     }
 
+
+    /** Painel dos binários externos: resumo de pasta/versão e botão para abrir o gerenciador. */
+    private VBox buildBinariesPanel() {
+        VBox panel = panel("Binários do aplicativo (yt-dlp, QuickJS e ffmpeg)",
+                "Ferramentas externas que o Palco usa para buscar, tocar e baixar vídeos. Abra o gerenciador para ver "
+                        + "a pasta e a versão de cada uma, atualizar para a última versão com um clique ou escolher "
+                        + "uma versão publicada em “Versões...” — o download tem novas tentativas automáticas e o "
+                        + "arquivo só substitui o atual depois de validado.");
+
+        VBox rows = new VBox(
+                summaryRow("yt-dlp", ytDlpSummary),
+                summaryRow("QuickJS", quickJsSummary),
+                summaryRow("ffmpeg", ffmpegSummary));
+        Button manage = Ui.button("Gerenciar binários...", "sliders", "btn", "btn-soft", "btn-compact");
+        manage.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
+        manage.setOnAction(event -> host.showModal(new BinariesModal(ctx, host, this::refreshBinaries)));
+        Ui.tooltip(manage, "Abrir o gerenciador de binários: pasta, versão, atualizar para a última ou escolher uma versão de yt-dlp, QuickJS e ffmpeg");
+        HBox actions = new HBox(manage);
+        actions.setAlignment(Pos.CENTER_LEFT);
+
+        panel.getChildren().addAll(rows, actions);
+        return panel;
+    }
+
+    private static HBox summaryRow(String name, Label value) {
+        Label key = new Label(name);
+        key.getStyleClass().add("binary-summary-name");
+        value.getStyleClass().add("status-value");
+        value.setWrapText(true);
+        HBox.setHgrow(value, Priority.ALWAYS);
+        HBox row = new HBox(10, key, value);
+        row.setAlignment(Pos.CENTER_LEFT);
+        row.getStyleClass().add("binary-summary-row");
+        return row;
+    }
+
+    /** Relê pasta e versão dos três binários (em segundo plano) para o resumo do painel. */
+    private void refreshBinaries() {
+        Thread.ofVirtual().name("palco-admin-bins").start(() -> {
+            String yt = summaryOf(BinaryManager.YTDLP);
+            String qjs = summaryOf(BinaryManager.QUICKJS);
+            String ff = summaryOf(BinaryManager.FFMPEG);
+            Platform.runLater(() -> {
+                ytDlpSummary.setText(yt);
+                quickJsSummary.setText(qjs);
+                ffmpegSummary.setText(ff);
+            });
+        });
+    }
+
+    private String summaryOf(String id) {
+        try {
+            BinaryManager.Binary info = switch (id) {
+                case BinaryManager.QUICKJS -> binaries.quickJs();
+                case BinaryManager.FFMPEG -> binaries.ffmpeg();
+                default -> binaries.ytDlp();
+            };
+            return BinaryManager.summary(info);
+        } catch (RuntimeException e) {
+            return "não foi possível ler agora";
+        }
+    }
 
     private VBox buildDependenciesPanel() {
         VBox panel = panel("Busca e dependências",
@@ -500,6 +598,8 @@ public final class AdminView extends VBox {
             showVolume.setValue(s.showVolume);
             showVolumeValue.setText(Math.round(s.showVolume) + "%");
             searchLimit.getValueFactory().setValue(s.searchLimit);
+            fadeOutMs.getValueFactory().setValue(s.fadeOutMs);
+            showStopFadeMs.getValueFactory().setValue(s.showStopFadeMs);
             ytDlpPath.setText(s.ytDlpPath);
             cookiesBrowser.setText(s.cookiesFromBrowser);
             cookiesFile.setText(s.cookiesFile);
@@ -526,6 +626,8 @@ public final class AdminView extends VBox {
         s.previewVolume = current.previewVolume;
         s.maxHeight = qualityHeight(quality.getSelectionModel().getSelectedIndex());
         s.searchLimit = searchLimit.getValue();
+        s.fadeOutMs = fadeOutMs.getValue();
+        s.showStopFadeMs = showStopFadeMs.getValue();
         s.ytDlpPath = ytDlpPath.getText() == null ? "" : ytDlpPath.getText().trim();
         s.cookiesFromBrowser = cookiesBrowser.getText() == null ? "" : cookiesBrowser.getText().trim();
         s.cookiesFile = cookiesFile.getText() == null ? "" : cookiesFile.getText().trim();
@@ -557,6 +659,7 @@ public final class AdminView extends VBox {
         if (before.ytDlpPath == null ? updated.ytDlpPath != null : !before.ytDlpPath.equals(updated.ytDlpPath)) {
             ctx.ytDlp.probe();
             refreshStatus();
+            refreshBinaries();
         }
     }
 
@@ -564,9 +667,13 @@ public final class AdminView extends VBox {
         refreshScreens();
         refreshStatus();
         checkYtDlpLatest();
+        refreshBinaries();
         Thread.ofVirtual().name("palco-admin-refresh").start(() -> {
             ctx.ytDlp.probe();
-            Platform.runLater(this::refreshStatus);
+            Platform.runLater(() -> {
+                refreshStatus();
+                refreshBinaries();
+            });
         });
     }
 

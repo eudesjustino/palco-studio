@@ -459,7 +459,7 @@ public final class DownloadService {
      * Pasta que contém o ffmpeg: variável PALCO_FFMPEG, pastas do app (bin/, tools/,
      * app/) ou o PATH do sistema. Retorna null quando não há ffmpeg disponível.
      */
-    static Path findFfmpegDir(Path appHome) {
+    public static Path findFfmpegDir(Path appHome) {
         boolean windows = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
         String exe = windows ? "ffmpeg.exe" : "ffmpeg";
         String env = System.getenv("PALCO_FFMPEG");

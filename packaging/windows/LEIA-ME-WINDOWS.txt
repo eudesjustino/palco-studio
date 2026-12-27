@@ -45,8 +45,10 @@ TELA DO OPERADOR
   fechar ao terminar a fila, ocultar cursor, Ao vivo quadro a quadro
   (recomendado, ligado por padrao; desligado usa o espelho), qualidade
   maxima, volume do show, resultados por pagina, plugin do navegador,
-  yt-dlp (versao e atualizar), cookies e verificacao do YouTube, pasta de
-  downloads.
+  yt-dlp (versao e atualizar), gerenciador de binarios (yt-dlp, QuickJS e
+  ffmpeg: pasta, versao, atualizar para a ultima ou escolher uma versao
+  publicada), fade-out (fim dos videos e encerramento do show, em ms),
+  cookies e verificacao do YouTube, pasta de downloads.
 - Creditos: link no rodape da barra lateral abre a janela com IASD -
   Igreja Adventista do Setimo Dia, Autor: Eudes Justino, e-mail
   eudesjustino@gmail.com e a versao do aplicativo.
@@ -72,21 +74,39 @@ REPRODUCAO
   modo reserva, o espelho) passa por tres buffers em rodizio - um na
   tela, um pronto e um que o VLC esta escrevendo -, entao o VLC nunca
   sobrescreve o quadro que a interface ainda esta desenhando.
-- Fade-out no fim de todo video: nos ultimos 1,5 s o som e a imagem caem
-  suavemente ate zero (na previa, no talao e na aba Ao vivo) e o quadro
-  final fica preto, sem corte seco. Clipes curtos usam um fade
-  proporcional (nunca mais que a metade do video). O botao "Encerrar
-  show" tambem faz fade: som e imagem caem em 0,7 s antes de fechar o
-  talao.
+- Fade-out no fim de todo video: por padrao nos ultimos 1,5 s o som e a
+  imagem caem suavemente ate zero (na previa, no talao e na aba Ao vivo)
+  e o quadro final fica preto, sem corte seco. Clipes curtos usam um
+  fade proporcional (nunca mais que a metade do video). O botao
+  "Encerrar show" tambem faz fade: som e imagem caem em 0,7 s antes de
+  fechar o talao. Os dois tempos sao configuraveis em Administracao >
+  Fade-out ("Fade no fim do video (ms)" e "Fade ao encerrar o show
+  (ms)"; 0 desliga).
 - Runtime de JavaScript (QuickJS): o YouTube passou a exigir um runtime
-  de JavaScript para liberar todos os formatos de video. Na primeira
-  vez que precisa, o aplicativo baixa o QuickJS sozinho (~2 MB, do
-  GitHub do quickjs-ng) para bin\qjs.exe, ao lado do executavel, e o usa
-  automaticamente (Deno, Node.js ou Bun instalados no computador tambem
-  sao aproveitados, antes do download). E preciso internet nessa
-  primeira vez. Se mesmo assim aparecer "Requested format is not
-  available", atualize o yt-dlp em Administracao > Avancado e reabra o
-  aplicativo.
+  de JavaScript para liberar todos os formatos de video. O QuickJS ja
+  vem embutido no aplicativo (o mesmo arquivo que gerou o pacote) e e
+  instalado em bin\qjs.exe na primeira execucao, sem precisar de
+  internet (Deno, Node.js ou Bun instalados no computador tambem sao
+  aproveitados, antes dele). So se o arquivo embutido nao existir ou nao
+  rodar no computador e que o aplicativo baixa o QuickJS (~2 MB, do
+  GitHub do quickjs-ng). Se mesmo assim aparecer "Requested format is
+  not available", abra Administracao > Gerenciar binarios..., clique em
+  Atualizar no QuickJS e no yt-dlp e reabra o aplicativo.
+- Binarios do aplicativo: Administracao > "Binarios do aplicativo" >
+  "Gerenciar binarios..." abre um quadro com yt-dlp, QuickJS e ffmpeg,
+  mostrando a pasta e a versao de cada um. "Atualizar" (ou "Instalar")
+  baixa a ultima versao publicada; "Versoes..." lista as versoes
+  disponiveis (a primeira e a ultima) para voce escolher e instalar com
+  "Instalar versao"; "Abrir pasta" mostra o arquivo no Explorer. A
+  pasta e a versao sao relidas sozinhas ao abrir o quadro e depois de
+  cada acao. O ffmpeg e opcional para tocar (o pacote ja o traz); no
+  Windows, "Atualizar" baixa o build do gyan.dev e a lista de versoes
+  vem dos builds do BtbN (GitHub).
+- Falhas de rede: toda acao que baixa algo (binarios, buscas,
+  miniaturas, plugin) tenta de novo sozinha ate 3 vezes, com espera de
+  0,5 s, 1,5 s e 3 s; so depois de todas falharem o erro aparece na
+  tela. O log (logs\palco.log) mostra cada tentativa na linha "[net]
+  ... tentativa 1 de 3 falhou (...); nova tentativa em N ms".
 - Tocar na previa ou no show e SEMPRE online (em tempo real), mas quem
   fala com o YouTube e o Palco, nao o VLC: cada stream (video e, no DASH,
   o audio) e baixado pelo app para um buffer local (tmp\relay) e o VLC le
@@ -308,6 +328,8 @@ Estrutura do pacote
   vlc\                       VLC 3.0.21 portatil (reproducao e streaming)
   bin\yt-dlp.exe             yt-dlp (pesquisa, resolucao de stream, download)
   bin\ffmpeg.exe             ffmpeg (junta video e audio nos downloads)
+  bin\qjs.exe                QuickJS (runtime de JavaScript do YouTube; o app
+                             instala sozinho na 1a execucao, do que vem embutido)
   licencas\                  avisos de licenca de terceiros
   LEIA-ME-WINDOWS.txt        este arquivo
 
@@ -315,7 +337,8 @@ Problemas comuns
 ----------------
 - "Nao foi possivel tocar este video" ou yt-dlp pedindo confirmacao de
   que voce nao e um robo: o YouTube mudou algo ou bloqueou seu IP.
-  Atualize o yt-dlp baixando a versao mais recente em
+  Abra Administracao > Gerenciar binarios... > Atualizar no yt-dlp (ou
+  escolha uma versao em Versoes...) ou baixe a versao mais recente em
   https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
   e substitua bin\yt-dlp.exe. Se persistir, em Administracao configure
   "Cookies do navegador" (ex.: chrome, edge, firefox) ou um arquivo
@@ -324,13 +347,14 @@ Problemas comuns
   computador.
 - "Requested format is not available" ao tocar um video online: o YouTube
   nao liberou nenhum formato para o yt-dlp, em geral porque falta o
-  runtime de JavaScript. O aplicativo baixa o QuickJS sozinho para
-  bin\qjs.exe na pasta do aplicativo (precisa de internet nessa primeira
-  vez); confirme no log (logs\palco.log) as linhas "QuickJS instalado em
-  ..." e "Runtime de JavaScript para o YouTube: quickjs:...". Se nao
-  aparecerem, atualize o yt-dlp em Administracao > Avancado, feche e
-  abra o aplicativo de novo. Como alternativa, baixe o video pela Fila e
-  toque do arquivo baixado.
+  runtime de JavaScript. O QuickJS vai embutido no aplicativo e e
+  instalado sozinho em bin\qjs.exe na primeira execucao (sem internet);
+  confirme no log (logs\palco.log) as linhas "QuickJS embutido no
+  aplicativo ..." ou "QuickJS instalado em ..." e "Runtime de JavaScript
+  para o YouTube: quickjs:...". Se nao aparecerem, abra Administracao >
+  Gerenciar binarios... e clique em Atualizar no QuickJS e no yt-dlp;
+  feche e abra o aplicativo de novo. Como alternativa, baixe o video
+  pela Fila e toque do arquivo baixado.
 - Videos online nao iniciam, mas o audio do sistema esta mudo ou o
   volume da tela do show esta em 0: ajuste o volume na tela Ao vivo.
 - Sem som (na previa e no show) ou download falhando com "unable to
@@ -369,7 +393,11 @@ Problemas comuns
   mova a pasta plugin\ depois de instalar; se mudar de lugar, remova e
   carregue de novo).
 - Aviso de rede corporativa/proxy: o yt-dlp usa as configuracoes de rede
-  do Windows; em redes restritas o YouTube pode nao responder.
+  do Windows; em redes restritas o YouTube pode nao responder. O Palco
+  repete sozinho cada acao de rede (binarios, buscas, miniaturas, plugin)
+  ate 3 vezes, com espera de 0,5 s, 1,5 s e 3 s, antes de mostrar o erro;
+  no log cada tentativa aparece como "[net] ... tentativa 1 de 3 falhou
+  (...)".
 
 Licencas de terceiros (ver pasta licencas\)
 -------------------------------------------

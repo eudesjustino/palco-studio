@@ -1,6 +1,7 @@
 package br.com.palco.thumbnail;
 
 import br.com.palco.domain.Video;
+import br.com.palco.core.Net;
 import javafx.application.Platform;
 import javafx.scene.image.Image;
 
@@ -304,7 +305,8 @@ public final class ThumbnailService {
                     .header("User-Agent", "PalcoStudio/1.0")
                     .GET()
                     .build();
-            HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            // Duas tentativas: se o servidor falhar (429/5xx), tenta de novo antes de desistir.
+            HttpResponse<InputStream> response = Net.send(http, request, HttpResponse.BodyHandlers.ofInputStream(), 2, null);
             if (response.statusCode() / 100 != 2) {
                 return false;
             }

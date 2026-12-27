@@ -2,6 +2,7 @@ package br.com.palco.ytdlp;
 
 import br.com.palco.core.AppPaths;
 import br.com.palco.core.AppSettings;
+import br.com.palco.core.Net;
 import br.com.palco.core.ProcessResult;
 import br.com.palco.core.ProcessRunner;
 
@@ -49,14 +50,24 @@ public final class YtDlpUpdater {
                 .header("User-Agent", "PalcoStudio")
                 .GET()
                 .build();
-        HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
-        String location = response.headers().firstValue("Location").orElse("");
-        String tag = tagFromLocation(location);
-        if (tag == null) {
-            // Alguns proxies seguem o redirecionamento; nesse caso a URI final traz a tag.
-            tag = tagFromLocation(response.uri().toString());
-        }
-        return Optional.ofNullable(tag);
+        return Net.retry("consultar a última versão do yt-dlp", () -> {
+            HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
+            String location = response.headers().firstValue("Location").orElse("");
+            String tag = tagFromLocation(location);
+            if (tag == null) {
+                // Alguns proxies seguem o redirecionamento; nesse caso a URI final traz a tag.
+                tag = tagFromLocation(response.uri().toString());
+            }
+            if (tag != null) {
+                return Optional.of(tag);
+            }
+            int code = response.statusCode();
+            String message = "O GitHub não informou a última versão do yt-dlp (HTTP " + code + ").";
+            if (Net.isTransient(code) || code == 200) {
+                throw new IOException(message);
+            }
+            throw new Net.PermanentException(message);
+        });
     }
 
     /** Extrai a tag de uma URL como {@code https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12}. */
@@ -185,28 +196,38 @@ public final class YtDlpUpdater {
                 .header("User-Agent", "PalcoStudio")
                 .GET()
                 .build();
-        HttpResponse<Path> response = client.send(request, HttpResponse.BodyHandlers.ofFile(tmp));
-        if (response.statusCode() != 200) {
-            Files.deleteIfExists(tmp);
-            throw new IOException("O GitHub respondeu " + response.statusCode() + " ao baixar o yt-dlp " + version + ".");
-        }
-        if (Files.size(tmp) < 100_000) {
-            Files.deleteIfExists(tmp);
-            throw new IOException("O arquivo baixado do yt-dlp parece incompleto. Tente novamente.");
-        }
-
-        notify(progress, "Validando o yt-dlp baixado...");
         try {
-            tmp.toFile().setExecutable(true, false);
-            ProcessResult check = runner.run(java.util.List.of(tmp.toAbsolutePath().toString(), "--version"),
-                    Duration.ofSeconds(20));
-            if (!check.ok() || check.stdout().isBlank()) {
+            Net.retry("baixar yt-dlp " + version, progress, () -> {
                 Files.deleteIfExists(tmp);
-                throw new IOException("O yt-dlp baixado não executou corretamente. O arquivo atual foi mantido.");
-            }
+                HttpResponse<Path> response = client.send(request, HttpResponse.BodyHandlers.ofFile(tmp));
+                if (response.statusCode() != 200) {
+                    Files.deleteIfExists(tmp);
+                    String message = "O GitHub respondeu " + response.statusCode() + " ao baixar o yt-dlp " + version + ".";
+                    if (Net.isTransient(response.statusCode())) {
+                        throw new IOException(message);
+                    }
+                    throw new Net.PermanentException(message);
+                }
+                long size = Files.size(tmp);
+                if (size < 100_000) {
+                    Files.deleteIfExists(tmp);
+                    throw new IOException("o arquivo baixado do yt-dlp chegou incompleto (" + size + " bytes)");
+                }
+                notify(progress, "Validando o yt-dlp baixado...");
+                tmp.toFile().setExecutable(true, false);
+                ProcessResult check = runner.run(java.util.List.of(tmp.toAbsolutePath().toString(), "--version"),
+                        Duration.ofSeconds(20));
+                if (!check.ok() || check.stdout().isBlank()) {
+                    Files.deleteIfExists(tmp);
+                    throw new IOException("o yt-dlp baixado não executou corretamente");
+                }
+                return check.stdout().trim();
+            });
         } catch (IOException e) {
             Files.deleteIfExists(tmp);
-            throw e;
+            String message = e instanceof Net.PermanentException ? e.getMessage()
+                    : "O arquivo baixado do yt-dlp parece incompleto ou não executou. O arquivo atual foi mantido. (" + e.getMessage() + ")";
+            throw new IOException(message, e);
         }
 
         notify(progress, "Instalando yt-dlp " + version + "...");

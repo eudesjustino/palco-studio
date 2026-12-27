@@ -11,6 +11,27 @@ class FadeOutTest {
     private static final long FADE = 1500;
 
     @Test
+    void duracaoPadraoVemDaAdministracao() {
+        long antes = FadeOut.defaultMillis();
+        try {
+            FadeOut.setDefaultMillis(2000);
+            assertEquals(2000, FadeOut.defaultMillis());
+            assertEquals(2000, FadeOut.span(60_000, FadeOut.defaultMillis()));
+            assertEquals(0.5, FadeOut.factor(59_000, 60_000, FadeOut.defaultMillis()), 1e-9);
+            // 0 desliga o fade; acima de 10 s é limitado.
+            FadeOut.setDefaultMillis(0);
+            assertEquals(0, FadeOut.span(60_000, FadeOut.defaultMillis()));
+            assertEquals(1.0, FadeOut.factor(59_999, 60_000, FadeOut.defaultMillis()), 1e-9);
+            FadeOut.setDefaultMillis(99_999);
+            assertEquals(10_000, FadeOut.defaultMillis());
+            FadeOut.setDefaultMillis(-5);
+            assertEquals(0, FadeOut.defaultMillis());
+        } finally {
+            FadeOut.setDefaultMillis(antes);
+        }
+    }
+
+    @Test
     void antesDoTrechoFinalFicaCheio() {
         assertEquals(1.0, FadeOut.factor(0, 60_000, FADE), 1e-9);
         assertEquals(1.0, FadeOut.factor(58_500, 60_000, FADE), 1e-9);

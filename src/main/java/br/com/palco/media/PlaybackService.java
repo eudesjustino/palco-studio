@@ -135,9 +135,16 @@ public final class PlaybackService {
     private final DoubleProperty previewFade = new SimpleDoubleProperty(0);
     private final DoubleProperty showFade = new SimpleDoubleProperty(0);
     private final AtomicBoolean fadeLoopRunning = new AtomicBoolean();
-    /** Duração do fade-out do botão "Encerrar show" (som e imagem antes de fechar). */
+    /** Duração padrão do fade-out do botão "Encerrar show" (Administração troca; 0 fecha na hora). */
     private static final long STOP_FADE_MS = 700;
     private boolean stopFadeRunning;
+    /** Tempo máximo para preparar uma tentativa da prévia (yt-dlp + relay) antes de desistir. */
+    private static final long PREVIEW_RESOLVE_DEADLINE_MS = 100_000;
+    /** Quadros que a prévia já tinha recebido quando a tentativa atual começou. */
+    private long previewFramesAtStart;
+    /** Muda a cada tentativa da prévia (invalida o prazo de preparação anterior). */
+    private long previewAttemptToken;
+    private Timeline previewDeadline;
 
     private VlcEngine vlcEngine;
     private ImageView previewImageView;
@@ -241,6 +248,7 @@ public final class PlaybackService {
         AppSettings s = settings.get();
         this.showVolume.set(s.showVolume);
         this.showMuted.set(false);
+        FadeOut.setDefaultMillis(s.fadeOutMs);
     }
 
     public void setOnError(Consumer<String> onError) {
@@ -427,7 +435,15 @@ public final class PlaybackService {
 
                 @Override
                 public void onFinished() {
-                    Platform.runLater(() -> previewPlaying.set(false));
+                    Platform.runLater(() -> {
+                        previewPlaying.set(false);
+                        // O stream terminou sem a prévia ter começado a tocar
+                        // (link recusado, mídia vazia): conta como falha para a
+                        // escada de tentativas continuar em vez de ficar no aviso.
+                        if (previewLoading.get()) {
+                            handlePreviewFailure();
+                        }
+                    });
                 }
 
                 @Override
@@ -573,7 +589,7 @@ public final class PlaybackService {
      * espelho).
      */
     private void armFadeIfNeeded(long length, long millis) {
-        long span = FadeOut.span(length, FadeOut.DEFAULT_MILLIS);
+        long span = FadeOut.span(length, FadeOut.defaultMillis());
         if (span > 0 && millis >= length - span - 250 && millis < length
                 && fadeLoopRunning.compareAndSet(false, true)) {
             Thread.ofVirtual().name("palco-fade-out").start(this::runFadeLoop);
@@ -641,10 +657,10 @@ public final class PlaybackService {
 
     /** O player está no trecho final do vídeo (onde a imagem escurece)? */
     private static boolean inFadeWindow(PlayerSession session, long length) {
-        if (session == null || length <= 0 || FadeOut.DEFAULT_MILLIS <= 0) {
+        if (session == null || length <= 0 || FadeOut.defaultMillis() <= 0) {
             return false;
         }
-        long span = FadeOut.span(length, FadeOut.DEFAULT_MILLIS);
+        long span = FadeOut.span(length, FadeOut.defaultMillis());
         long t = session.time();
         if (t >= length - 40) {
             return false;
@@ -661,10 +677,10 @@ public final class PlaybackService {
      * mídia termina dentro do trecho final, o quadro final fica preto (1.0).
      */
     private static double fadeAt(PlayerSession session, long length) {
-        if (session == null || length <= 0 || FadeOut.DEFAULT_MILLIS <= 0) {
+        if (session == null || length <= 0 || FadeOut.defaultMillis() <= 0) {
             return 0.0;
         }
-        return FadeOut.dim(session.time(), length, FadeOut.DEFAULT_MILLIS);
+        return FadeOut.dim(session.time(), length, FadeOut.defaultMillis());
     }
 
     /**
@@ -864,6 +880,7 @@ public final class PlaybackService {
      * com o quadro do vídeo anterior).
      */
     private void resolveAndPlayPreview(Video video, long gen, int attempt) {
+        armPreviewDeadline(gen, attempt);
         boolean compatible = attempt >= 1;
         // Se outro vídeo for pedido antes deste terminar, o yt-dlp é encerrado e
         // este pedido é descartado (vale sempre o pedido mais novo).
@@ -955,6 +972,38 @@ public final class PlaybackService {
         });
     }
 
+    /**
+     * Prazo de preparação da prévia: se o yt-dlp e o relay não entregarem o
+     * vídeo em {@link #PREVIEW_RESOLVE_DEADLINE_MS}, a tentativa é dada como
+     * falha (vai para a próxima forma ou mostra o aviso). Sem isto, um yt-dlp
+     * ou um download que não responde deixava a prévia presa em "Tentando
+     * outro formato de vídeo..." para sempre.
+     */
+    private void armPreviewDeadline(long gen, int attempt) {
+        stopPreviewDeadline();
+        long token = ++previewAttemptToken;
+        previewDeadline = new Timeline(new KeyFrame(Duration.millis(PREVIEW_RESOLVE_DEADLINE_MS), e -> {
+            stopPreviewDeadline();
+            if (gen != previewGen.get() || token != previewAttemptToken) {
+                return;
+            }
+            Video video = previewVideo.get();
+            Diag.log("play", "Prévia " + (video == null ? "?" : video.id) + ": a preparação passou de "
+                    + PREVIEW_RESOLVE_DEADLINE_MS / 1000 + " s (tentativa " + attempt + ")");
+            previewFailureToken = -1; // esta tentativa ainda não teve falha tratada
+            handlePreviewFailure();
+        }));
+        previewDeadline.setCycleCount(1);
+        previewDeadline.play();
+    }
+
+    private void stopPreviewDeadline() {
+        if (previewDeadline != null) {
+            previewDeadline.stop();
+            previewDeadline = null;
+        }
+    }
+
     /** Manda a prévia tocar com o que o relay já tem no buffer (os primeiros bytes). */
     private void beginPreviewPlayback(long gen, Video video, ResolvedStream stream, RelaySession relay, int attempt) {
         if (gen != previewGen.get()) {
@@ -965,6 +1014,8 @@ public final class PlaybackService {
             previewSession = newPreviewSession();
         }
         previewAttempt = attempt;
+        previewFramesAtStart = previewFrames.frameCount();
+        stopPreviewDeadline();
         previewStreamLocal = stream.local();
         previewMediaToken++;
         closeRelay(previewRelay);
@@ -1002,7 +1053,12 @@ public final class PlaybackService {
                 stopPreviewWatch();
                 return;
             }
-            if (previewTime.get() >= STARTED_MS || session.isPlaying()) {
+            // Só para o vigia quando a prévia realmente começou: o tempo anda ou
+            // os quadros chegam ao player. O VLC diz "tocando" enquanto ainda
+            // abre o stream; se nada chegar, isto vira falha e a escada de
+            // tentativas continua (antes podia ficar preso em "Tentando outro
+            // formato de vídeo...").
+            if (previewTime.get() >= STARTED_MS || previewFrames.frameCount() > previewFramesAtStart) {
                 stopPreviewWatch();
                 return;
             }
@@ -1213,6 +1269,7 @@ public final class PlaybackService {
     public void stopPreview() {
         previewGen.incrementAndGet();
         stopPreviewWatch();
+        stopPreviewDeadline();
         if (previewSession != null) {
             previewSession.stopAsync();
         }
@@ -1885,13 +1942,14 @@ public final class PlaybackService {
             return;
         }
         PlayerSession session = showSession;
-        boolean onAir = session != null && showActive.get() && !showLoading.get()
+        long fadeMs = stopFadeMillis();
+        boolean onAir = fadeMs > 0 && session != null && showActive.get() && !showLoading.get()
                 && (showPlaying.get() || session.isPaused()) && showFade.get() < 0.98;
         if (onAir) {
             stopFadeRunning = true;
-            Diag.log("play", "Encerrar show: fade-out de " + STOP_FADE_MS + " ms");
-            session.fadeOutVolume(STOP_FADE_MS);
-            Timeline fade = new Timeline(new KeyFrame(Duration.millis(STOP_FADE_MS),
+            Diag.log("play", "Encerrar show: fade-out de " + fadeMs + " ms");
+            session.fadeOutVolume(fadeMs);
+            Timeline fade = new Timeline(new KeyFrame(Duration.millis(fadeMs),
                     new KeyValue(showFade, 1.0, Interpolator.EASE_IN)));
             fade.setOnFinished(event -> {
                 stopFadeRunning = false;
@@ -1901,6 +1959,12 @@ public final class PlaybackService {
             return;
         }
         stopShowNow();
+    }
+
+    /** Duração do fade ao "Encerrar show" (Administração); 0 fecha na hora. */
+    private long stopFadeMillis() {
+        AppSettings s = settings.get();
+        return s == null ? STOP_FADE_MS : Math.max(0L, Math.min(5_000L, s.showStopFadeMs));
     }
 
     private void stopShowNow() {
@@ -1978,6 +2042,7 @@ public final class PlaybackService {
 
     public void applySettings() {
         AppSettings s = settings.get();
+        FadeOut.setDefaultMillis(s.fadeOutMs);
         if (showWindow != null) {
             showWindow.setAlwaysOnTop(s.showAlwaysOnTop);
             showWindow.setSameScreenAsOperator(s.operatorScreen == s.showScreen);
