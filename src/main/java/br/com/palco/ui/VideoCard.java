@@ -173,7 +173,7 @@ public final class VideoCard extends HBox {
         ctx.thumbnails.load(video, this::setThumbnail);
 
         // Ao passar o mouse, já prepara o link do vídeo para abrir quase instantâneo.
-        prefetchDelay.setOnFinished(event -> ctx.streamResolver.prefetch(video));
+        prefetchDelay.setOnFinished(event -> ctx.sourceBroker.prefetch(video));
         setOnMouseEntered(event -> prefetchDelay.playFromStart());
         setOnMouseExited(event -> prefetchDelay.stop());
     }

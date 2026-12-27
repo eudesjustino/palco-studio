@@ -379,7 +379,7 @@ public final class QueueView extends VBox {
         // Ao passar o mouse na linha, já prepara o link do vídeo: quando o
         // operador clica em Prévia ou no show, o vídeo abre quase na hora.
         PauseTransition prefetchDelay = new PauseTransition(Duration.millis(150));
-        prefetchDelay.setOnFinished(event -> ctx.streamResolver.prefetch(video));
+        prefetchDelay.setOnFinished(event -> ctx.sourceBroker.prefetch(video));
         row.setOnMouseEntered(event -> prefetchDelay.playFromStart());
         row.setOnMouseExited(event -> prefetchDelay.stop());
         return row;
@@ -650,7 +650,7 @@ public final class QueueView extends VBox {
                     host.hideModal();
                     if (added) {
                         ctx.thumbnails.load(fetched, image -> { });
-                        ctx.streamResolver.prefetch(fetched);
+                        ctx.sourceBroker.prefetch(fetched);
                         host.toast("Adicionado à fila: " + fetched.displayTitle(), ToastType.INFO);
                     } else {
                         host.toast("Este vídeo já está na fila.", ToastType.INFO);

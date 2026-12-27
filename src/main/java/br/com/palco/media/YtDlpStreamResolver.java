@@ -184,11 +184,13 @@ public final class YtDlpStreamResolver implements StreamResolver {
         AccessPlan p = plan == null ? AccessPlan.STANDARD : plan;
         int maxHeight = maxHeightOverride > 0 ? maxHeightOverride : settings.get().maxHeight;
         String key = cacheKey(video.id, maxHeight, compatible) + (p.standard() ? "" : "@" + p.slug());
-        if (p.standard()) {
-            CachedUrls cached = cache.get(key);
-            if (cached != null && cached.valid()) {
-                return cached.toStream(video, key);
-            }
+        // O cache vale para qualquer plano: a chave já inclui o plano (slug) e
+        // invalidate(videoId) apaga todas as variantes do vídeo. Sem isto o plano
+        // grudado (outro cliente do YouTube) chamaria o yt-dlp de novo a cada
+        // vídeo, mesmo com o link recém-resolvido.
+        CachedUrls cached = cache.get(key);
+        if (cached != null && cached.valid()) {
+            return cached.toStream(video, key);
         }
 
         Pending created = new Pending();

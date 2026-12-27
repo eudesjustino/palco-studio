@@ -6,6 +6,7 @@ import br.com.palco.core.SettingsStore;
 import br.com.palco.domain.Video;
 import br.com.palco.download.DownloadStore;
 import br.com.palco.media.engine.PlaybackEngine;
+import br.com.palco.media.source.SourceBroker;
 import br.com.palco.media.engine.PlaybackEngines;
 import br.com.palco.media.engine.mpv.MpvNative;
 import br.com.palco.media.engine.mpv.MpvPlayerSession;
@@ -132,6 +133,8 @@ public final class PlaybackService {
     private static final long NETWORK_LOG_INTERVAL_MS = 10_000;
 
     private final StreamResolver resolver;
+    /** Intermediário das fontes (quando o resolvedor é um {@link SourceBroker}): ordem por saúde, hedge e plano grudado. */
+    private final SourceBroker broker;
     private final PlaylistService playlist;
     private final DownloadStore downloadStore;
     private final SettingsStore settingsStore;
@@ -366,6 +369,7 @@ public final class PlaybackService {
                            SettingsStore settingsStore, Supplier<AppSettings> settings, Path appHome,
                            Path relayTmp) {
         this.resolver = resolver;
+        this.broker = resolver instanceof SourceBroker b ? b : null;
         this.playlist = playlist;
         this.downloadStore = downloadStore;
         this.settingsStore = settingsStore;
@@ -461,7 +465,7 @@ public final class PlaybackService {
             return; // saiu da fila enquanto esperava
         }
         try {
-            ResolvedStream stream = resolver.resolveQuality(video, initialQualityHeight(), () -> false);
+            ResolvedStream stream = resolveFor(video, initialQualityHeight(), false, () -> false, 0);
             if (stream == null || stream.local() || stream.cacheKey() == null) {
                 return;
             }
@@ -1185,7 +1189,6 @@ public final class PlaybackService {
         armPreviewDeadline(gen, attempt);
         boolean compatible = attempt >= 1;
         int quality = previewQualityHeight > 0 ? previewQualityHeight : settings.get().maxHeight;
-        AccessPlan plan = accessPlan(previewAccess);
         // Se outro vídeo for pedido antes deste terminar, o yt-dlp é encerrado e
         // este pedido é descartado (vale sempre o pedido mais novo).
         java.util.function.BooleanSupplier cancelled = () -> gen != previewGen.get();
@@ -1193,8 +1196,8 @@ public final class PlaybackService {
         executor.submit(() -> {
             ResolvedStream stream;
             try {
-                stream = compatible ? resolver.resolveCompatible(video, cancelled, plan)
-                        : resolver.resolveQuality(video, quality, cancelled, plan);
+                stream = resolveFor(video, quality, compatible, cancelled, previewAccess);
+                previewAccess = Math.max(previewAccess, wonIndex(video));
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     if (gen != previewGen.get()) {
@@ -1203,10 +1206,13 @@ public final class PlaybackService {
                     }
                     String msg = messageOf(e);
                     Diag.log("play", "Prévia " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + msg);
-                    if (isLinkRefused(msg) && canRetryOnline(video) && previewAccess + 1 < accessSteps()) {
+                    if (isLinkRefused(msg) && canRetryOnline(video) && previewAccess + 1 < accessStepCount()) {
                         previewRefused = true;
                         retryPreviewWithNextAccess(video, msg);
                         return;
+                    }
+                    if (isLinkRefused(msg) && canRetryOnline(video)) {
+                        notePlanRefused(previewAccess); // último plano da escada também conta contra a saúde
                     }
                     if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
                         // O seletor padrão não encontrou formato: vai direto ao compatível.
@@ -1267,9 +1273,12 @@ public final class PlaybackService {
                         if (refused) {
                             previewRefused = true;
                         }
-                        if (refused && canRetryOnline(video) && previewAccess + 1 < accessSteps()) {
+                        if (refused && canRetryOnline(video) && previewAccess + 1 < accessStepCount()) {
                             retryPreviewWithNextAccess(video, why);
                             return;
+                        }
+                        if (refused && canRetryOnline(video)) {
+                            notePlanRefused(previewAccess); // último plano da escada também conta contra a saúde
                         }
                         handlePreviewFailure();
                     });
@@ -1753,7 +1762,7 @@ public final class PlaybackService {
                 // pode voltar ao plano padrão, que pode ser justamente o que o
                 // servidor recusa (era o que deixava o seletor "Qualidade" sem efeito
                 // nos vídeos que só entraram depois da escada de acesso).
-                stream = resolver.resolveQuality(video, height, cancelled, accessPlan(showAccess));
+                stream = resolveFor(video, height, false, cancelled, showAccess);
                 if (cancelled.getAsBoolean()) {
                     finishQualityPrep(prep);
                     return;
@@ -1928,14 +1937,18 @@ public final class PlaybackService {
             return;
         }
         finishQualityPrep(prep);
-        if (isLinkRefused(reason) && canRetryOnline(video) && showAccess + 1 < accessSteps()) {
+        if (isLinkRefused(reason) && canRetryOnline(video) && showAccess + 1 < accessStepCount()) {
+            notePlanRefused(showAccess);
             showAccess++;
             resolver.invalidate(video.id);
             Diag.log("play", "Show " + video.id + ": qualidade " + height + "p recusada (" + reason
-                    + "); tentando de novo com " + accessPlan(showAccess).label());
+                    + "); tentando de novo com " + planFor(showAccess).label());
             showStatus.set(previousStatus == null ? "" : previousStatus);
             requestShowQualityChange(video, height, why, up, manual);
             return;
+        }
+        if (isLinkRefused(reason) && canRetryOnline(video)) {
+            notePlanRefused(showAccess); // último plano da escada também conta contra a saúde
         }
         abortShowQualityChange(video, height, reason, prep, gen, previousStatus);
     }
@@ -2171,7 +2184,7 @@ public final class PlaybackService {
             resolver.invalidate(video.id);
             int quality = showQualityHeight > 0 ? showQualityHeight : settings.get().maxHeight;
             Diag.log("play", "Show " + video.id + ": re-resolvendo o vídeo (link recusado no meio da reprodução)");
-            return resolver.resolveQuality(video, quality, cancelled, accessPlan(showAccess));
+            return resolveFor(video, quality, false, cancelled, showAccess);
         };
     }
 
@@ -2181,7 +2194,7 @@ public final class PlaybackService {
             resolver.invalidate(video.id);
             int quality = previewQualityHeight > 0 ? previewQualityHeight : settings.get().maxHeight;
             Diag.log("play", "Prévia " + video.id + ": re-resolvendo o vídeo (link recusado no meio da reprodução)");
-            return resolver.resolveQuality(video, quality, cancelled, accessPlan(previewAccess));
+            return resolveFor(video, quality, false, cancelled, previewAccess);
         };
     }
 
@@ -2202,7 +2215,7 @@ public final class PlaybackService {
         int quality = initialQualityHeight();
         executor.submit(() -> {
             try {
-                ResolvedStream nextStream = resolver.resolveQuality(next, quality, () -> false);
+                ResolvedStream nextStream = resolveFor(next, quality, false, () -> false, 0);
                 if (nextStream == null || nextStream.local() || nextStream.cacheKey() == null) {
                     return;
                 }
@@ -2222,6 +2235,7 @@ public final class PlaybackService {
         previewLoggedAttempt = previewAttempt;
         Diag.log("play", "Prévia " + video.id + ": começou a tocar " + (System.nanoTime() - previewRequestedAt) / 1_000_000
                 + " ms após o pedido (tentativa " + previewAttempt + ")");
+        notePlanPlayed(previewAccess);
     }
 
     private void logShowStarted() {
@@ -2232,6 +2246,7 @@ public final class PlaybackService {
         showLoggedAttempt = showAttempt;
         Diag.log("play", "Show " + video.id + ": começou a tocar " + (System.nanoTime() - showRequestedAt) / 1_000_000
                 + " ms após o pedido (tentativa " + showAttempt + ")");
+        notePlanPlayed(showAccess);
     }
 
     /**
@@ -2246,8 +2261,9 @@ public final class PlaybackService {
      * depois outro cliente do YouTube. Mantém o formato e o ponto da prévia.
      */
     private void retryPreviewWithNextAccess(Video video, String why) {
+        notePlanRefused(previewAccess);
         previewAccess++;
-        AccessPlan plan = accessPlan(previewAccess);
+        AccessPlan plan = planFor(previewAccess);
         long resumeAt = Math.max(previewStartPos, previewTime.get());
         previewResumeMillis = resumeAt;
         stopPreviewWatch();
@@ -2572,7 +2588,7 @@ public final class PlaybackService {
             // plano de acesso que fez o vídeo tocar).
             adopted.relay().adoptRecovery(showRecovery(video, gen));
             Diag.log("play", "Show " + video.id + ": assumindo o stream da prévia — só a tela muda (qualidade "
-                    + height + "p, plano de acesso " + accessPlan(showAccess).label() + ", "
+                    + height + "p, plano de acesso " + planFor(showAccess).label() + ", "
                     + adopted.relay().describe() + ")");
             executor.submit(() -> {
                 awaitReleases();
@@ -2652,13 +2668,12 @@ public final class PlaybackService {
     private void resolveShow(Video video, long gen, int attempt) {
         boolean compatible = attempt >= 1;
         int quality = showQualityHeight > 0 ? showQualityHeight : settings.get().maxHeight;
-        AccessPlan plan = accessPlan(showAccess);
         java.util.function.BooleanSupplier cancelled = () -> gen != showGen.get() || !showActive.get();
         executor.submit(() -> {
             ResolvedStream stream;
             try {
-                stream = compatible ? resolver.resolveCompatible(video, cancelled, plan)
-                        : resolver.resolveQuality(video, quality, cancelled, plan);
+                stream = resolveFor(video, quality, compatible, cancelled, showAccess);
+                showAccess = Math.max(showAccess, wonIndex(video));
             } catch (Exception e) {
                 Platform.runLater(() -> {
                     if (gen != showGen.get()) {
@@ -2667,12 +2682,15 @@ public final class PlaybackService {
                     }
                     String msg = messageOf(e);
                     Diag.log("play", "Show " + video.id + ": falha ao resolver (tentativa " + attempt + "): " + msg);
-                    if (isLinkRefused(msg) && canRetryOnline(video) && showAccess + 1 < accessSteps()) {
+                    if (isLinkRefused(msg) && canRetryOnline(video) && showAccess + 1 < accessStepCount()) {
                         // O YouTube recusou o link (403/410) ou pediu verificação: renova os
                         // cookies do navegador e, depois, tenta outro cliente do YouTube.
                         showRefused = true;
                         retryShowWithNextAccess(video, msg);
                         return;
+                    }
+                    if (isLinkRefused(msg) && canRetryOnline(video)) {
+                        notePlanRefused(showAccess); // último plano da escada também conta contra a saúde
                     }
                     if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
                         handleShowFailure(msg, MAX_ONLINE_ATTEMPTS - 1, false);
@@ -2720,9 +2738,12 @@ public final class PlaybackService {
                         if (refused) {
                             showRefused = true;
                         }
-                        if (refused && canRetryOnline(video) && showAccess + 1 < accessSteps()) {
+                        if (refused && canRetryOnline(video) && showAccess + 1 < accessStepCount()) {
                             retryShowWithNextAccess(video, why);
                             return;
+                        }
+                        if (refused && canRetryOnline(video)) {
+                            notePlanRefused(showAccess); // último plano da escada também conta contra a saúde
                         }
                         handleShowFailure("O servidor de vídeo recusou o link.");
                     });
@@ -2753,8 +2774,9 @@ public final class PlaybackService {
      * ponto onde o show estava.
      */
     private void retryShowWithNextAccess(Video video, String why) {
+        notePlanRefused(showAccess);
         showAccess++;
-        AccessPlan plan = accessPlan(showAccess);
+        AccessPlan plan = planFor(showAccess);
         long resumeAt = Math.max(showStartMillis, showTime.get());
         showStartMillis = resumeAt;
         showSeekStart = false;
@@ -3104,11 +3126,7 @@ public final class PlaybackService {
      * </ol>
      */
     static List<AccessPlan> accessPlans() {
-        return List.of(
-                AccessPlan.cookies(),
-                AccessPlan.client("default,-tv_samsung"),
-                AccessPlan.client("web_safari"),
-                AccessPlan.client("mweb"));
+        return SourceBroker.canonicalPlans();
     }
 
     /** Plano do passo de acesso informado (0 = padrão; acima do total = o último). */
@@ -3131,12 +3149,51 @@ public final class PlaybackService {
      * resolução com cookies renovados e outro cliente do YouTube.
      */
     static boolean isLinkRefused(String text) {
-        if (text == null || text.isBlank()) {
-            return false;
+        return SourceBroker.isRefused(text);
+    }
+
+    /** Plano do passo de acesso informado: usa a escada do broker (plano grudado primeiro) quando há um. */
+    private AccessPlan planFor(int access) {
+        return broker != null ? broker.planAt(access) : accessPlan(access);
+    }
+
+    /** Quantos passos de acesso existem no total (com broker: a escada dele; sem: a canônica). */
+    private int accessStepCount() {
+        return broker != null ? broker.steps() : accessSteps();
+    }
+
+    /** O servidor de vídeo recusou o link do plano deste passo: conta contra a saúde dele. */
+    private void notePlanRefused(int access) {
+        if (broker != null) {
+            broker.noteRefused(planFor(access));
         }
-        String t = text.toLowerCase(Locale.ROOT);
-        return t.contains("http 403") || t.contains("http 410") || t.contains("recusou o link")
-                || t.contains("forbidden") || t.contains("verificação anti-bot") || YtDlp.isBotCheck(text);
+    }
+
+    /** O vídeo começou a tocar com o plano deste passo: se não é o padrão, ele vira o plano preferido. */
+    private void notePlanPlayed(int access) {
+        if (broker != null) {
+            broker.noteWorked(planFor(access));
+        }
+    }
+
+    /** Índice, na escada, do plano que resolveu o vídeo por último (0 quando não há broker). */
+    private int wonIndex(Video video) {
+        return broker == null || video == null ? 0 : Math.max(0, broker.lastWinIndex(video.id, 0));
+    }
+
+    /**
+     * Resolve o vídeo pelo passo de acesso informado. No passo 0, com broker, usa
+     * o hedge (o plano preferido começa na hora e o próximo entra em paralelo se
+     * demorar); nos demais passos tenta só o plano daquele passo da escada.
+     */
+    private ResolvedStream resolveFor(Video video, int quality, boolean compatible,
+                                      java.util.function.BooleanSupplier cancelled, int access) {
+        if (access <= 0 && broker != null) {
+            return broker.resolveBest(video, quality, compatible, cancelled);
+        }
+        AccessPlan plan = planFor(access);
+        return compatible ? resolver.resolveCompatible(video, cancelled, plan)
+                : resolver.resolveQuality(video, quality, cancelled, plan);
     }
 
     /** Mensagem final do show quando o YouTube recusou todos os links tentados. */

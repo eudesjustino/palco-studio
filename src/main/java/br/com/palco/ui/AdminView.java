@@ -64,6 +64,7 @@ public final class AdminView extends VBox {
     private final Label ffmpegSummary = new Label("—");
     private final ComboBox<String> videoEngine = new ComboBox<>();
     private final Label engineStatus = new Label();
+    private final Label sourceStatus = new Label();
     private final Label dataDirLabel = new Label();
 
     private boolean loading;
@@ -161,6 +162,8 @@ public final class AdminView extends VBox {
 
         engineStatus.getStyleClass().add("status-value");
         engineStatus.setWrapText(true);
+        sourceStatus.getStyleClass().add("status-value");
+        sourceStatus.setWrapText(true);
         dataDirLabel.getStyleClass().add("status-value");
         dataDirLabel.setWrapText(true);
         screensInfo.getStyleClass().add("field-hint");
@@ -524,11 +527,60 @@ public final class AdminView extends VBox {
                 settingRow("Motor", "Motor usado para tocar a prévia e a tela do show. A libmpv é o motor de "
                         + "produção; o VLC fica como reserva. A troca vale na próxima abertura do aplicativo.", videoEngine),
                 settingRow("Em uso", "Motor carregado nesta sessão do aplicativo.", engineStatus),
+                groupTitle("Fontes do YouTube"),
+                settingRow("Planos de acesso", "Por qual plano de acesso (acesso padrão, cookies do navegador renovados, "
+                        + "outro cliente do YouTube) o Palco resolve os links. O plano que tocou por último vira o "
+                        + "preferido e é tentado primeiro nas próximas vezes; um plano recusado pelo servidor de vídeo "
+                        + "fica 10 minutos atrás dos outros.", sourceStatus),
+                new HBox(resetSourcesButton()),
                 groupTitle("Diagnóstico"),
                 settingRow("Pasta de dados", "Configurações, miniaturas, downloads e logs ficam aqui.", dataDirLabel),
                 new HBox(openFolder)
         );
         return panel;
+    }
+
+    /** Botão que esquece a saúde dos planos de acesso e volta ao acesso padrão primeiro. */
+    private Button resetSourcesButton() {
+        Button reset = Ui.button("Recomeçar do acesso padrão", "refresh", "btn", "btn-ghost", "btn-compact");
+        reset.setMinWidth(javafx.scene.layout.Region.USE_PREF_SIZE);
+        Ui.tooltip(reset, "Esquece qual plano de acesso funcionou ou foi recusado: o acesso padrão volta a ser o primeiro");
+        reset.setOnAction(event -> {
+            ctx.sourceBroker.health().clear();
+            refreshStatus();
+            host.toast("Histórico dos planos de acesso apagado: o acesso padrão volta a ser o primeiro.", ToastType.INFO);
+        });
+        return reset;
+    }
+
+    /** Texto do grupo "Fontes do YouTube": plano preferido (grudado) e planos de castigo. */
+    private void refreshSourceStatus() {
+        br.com.palco.media.source.SourceHealthStore health = ctx.sourceBroker.health();
+        String sticky = health.sticky();
+        StringBuilder text = new StringBuilder(sticky == null || sticky.isBlank()
+                ? "Acesso padrão primeiro (nenhum plano preferido ainda)"
+                : "Preferido: " + sourcePlanLabel(sticky));
+        java.util.List<String> blocked = new java.util.ArrayList<>();
+        for (String slug : health.snapshot().keySet()) {
+            if (health.blocked(slug)) {
+                blocked.add(sourcePlanLabel(slug));
+            }
+        }
+        if (!blocked.isEmpty()) {
+            text.append(" · de castigo por 10 min: ").append(String.join(", ", blocked));
+        }
+        sourceStatus.setText(text.toString());
+        sourceStatus.getStyleClass().removeAll("ok", "warn", "error");
+        sourceStatus.getStyleClass().add(blocked.isEmpty() ? "ok" : "warn");
+    }
+
+    private static String sourcePlanLabel(String slug) {
+        for (br.com.palco.media.AccessPlan plan : br.com.palco.media.source.SourceBroker.allPlans()) {
+            if (br.com.palco.media.source.SourceBroker.slugOf(plan).equals(slug)) {
+                return br.com.palco.media.source.SourceBroker.labelOf(plan);
+            }
+        }
+        return slug;
     }
 
     /** Título de grupo dentro de um painel da Administração (ex.: Busca, Downloads, Diagnóstico). */
@@ -724,6 +776,7 @@ public final class AdminView extends VBox {
             engineStatus.getStyleClass().add("error");
         }
         dataDirLabel.setText(ctx.paths.dataDir().toString());
+        refreshSourceStatus();
 
         pluginStatus.getStyleClass().removeAll("ok", "warn", "error");
         if (!ctx.settings().pluginEnabled) {

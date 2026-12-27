@@ -9,6 +9,8 @@ import br.com.palco.download.DownloadService;
 import br.com.palco.download.DownloadStore;
 import br.com.palco.media.PlaybackService;
 import br.com.palco.media.YtDlpStreamResolver;
+import br.com.palco.media.source.SourceBroker;
+import br.com.palco.media.source.SourceHealthStore;
 import br.com.palco.playlist.PlaylistService;
 import br.com.palco.playlist.QueueStore;
 import br.com.palco.search.SearchService;
@@ -36,6 +38,8 @@ public final class AppContext implements AutoCloseable {
     /** Persistência da fila entre execuções (queue.json). */
     public final QueueStore queueStore;
     public final YtDlpStreamResolver streamResolver;
+    /** Intermediário das fontes: escolhe o plano de acesso por saúde, com hedge e plano grudado persistido. */
+    public final SourceBroker sourceBroker;
     public final PlaybackService playback;
     public final ThumbnailService thumbnails;
     /** API local (127.0.0.1) que o plugin do navegador usa para ler e alterar a fila. */
@@ -76,7 +80,10 @@ public final class AppContext implements AutoCloseable {
         queueStore.attach(playlist);
         progress.update(0.27, "Preparando o player…");
         this.streamResolver = new YtDlpStreamResolver(ytDlp, downloadStore, settingsStore::settings);
-        this.playback = new PlaybackService(streamResolver, playlist, downloadStore,
+        this.sourceBroker = new SourceBroker(streamResolver,
+                new SourceHealthStore(paths.dataDir().resolve("source-health.json")),
+                SourceBroker.DEFAULT_HEDGE_DELAY_MS, () -> settingsStore.settings().maxHeight);
+        this.playback = new PlaybackService(sourceBroker, playlist, downloadStore,
                 settingsStore, settingsStore::settings, paths.appHome(), paths.tmpDir());
         progress.update(0.28, "Preparando as miniaturas…");
         this.thumbnails = new ThumbnailService(paths.thumbnailsDir());
@@ -109,7 +116,7 @@ public final class AppContext implements AutoCloseable {
         Thread.ofVirtual().name("palco-prefetch-fila").start(() -> {
             ytDlp.cookies().ensureFresh();
             if (!playlist.items().isEmpty()) {
-                streamResolver.prefetch(playlist.items().get(0));
+                sourceBroker.prefetch(playlist.items().get(0));
             }
         });
     }
