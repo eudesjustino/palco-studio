@@ -1,7 +1,9 @@
 PALCO STUDIO 1.0.0 - LINUX x64
 ===============================
 Requisitos: Java 21 no PATH (ou JAVA_HOME), VLC 3 instalado no sistema
-(libvlc + plugins) para reproducao de video, yt-dlp embutido em bin/yt-dlp.
+(libvlc + plugins) para reproducao de video e yt-dlp embutido em
+bin/yt-dlp. O QuickJS (runtime de JavaScript exigido pelo YouTube) o app
+baixa sozinho para bin/qjs na primeira vez que precisa.
 
 Executar:  ./iniciar-palco-studio.sh
 Opcoes:    PALCO_JAVA_OPTS="-Dpalco.dataDir=/tmp/palco-dados" ./iniciar-palco-studio.sh
@@ -62,6 +64,17 @@ faz hoje:
   anterior; pre-resolucao do 1o item da fila e ao passar o mouse; log em
   logs/palco.log com tempos e vigia de interface ("[ui] Interface travada ha
   N ms").
+- Fade-out no fim de todo video: nos ultimos 1,5 s o som e a imagem caem ate
+  zero (previa, talao, aba Ao vivo e espelho) e o quadro final fica preto;
+  clipes curtos usam um fade proporcional (no maximo a metade do video). O
+  botao "Encerrar show" tambem faz fade (0,7 s) antes de fechar o talao.
+- Runtime de JavaScript (QuickJS): o app baixa o QuickJS sozinho (~2 MB, do
+  GitHub do quickjs-ng) para bin/qjs na primeira vez que precisa e o usa
+  automaticamente (--js-runtimes quickjs:<caminho>); Deno, Node.js ou Bun
+  instalados tambem sao aproveitados, antes do download. Se aparecer
+  "Requested format is not available", atualize o yt-dlp em Administracao e
+  reabra o app (o log mostra "QuickJS instalado em ..." e "Runtime de
+  JavaScript para o YouTube: quickjs:...").
 - Download com yt-dlp + ffmpeg ate 1080p, com porcentagem e cancelar; cookies do
   navegador padrao usados sozinhos quando o YouTube pede verificacao.
 - Miniaturas com limpeza automatica (14 dias / 800 imagens / 60 MB); tela de

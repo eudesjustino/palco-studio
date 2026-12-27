@@ -11,6 +11,7 @@ import javafx.scene.input.KeyCombination;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.StackPane;
 import javafx.scene.paint.Color;
+import javafx.scene.shape.Rectangle;
 import javafx.stage.Screen;
 import javafx.stage.Stage;
 import javafx.stage.StageStyle;
@@ -26,6 +27,8 @@ import java.util.List;
 public final class ShowWindow {
     private final Stage stage;
     private final ImageView imageView;
+    /** Camada preta por cima do vídeo: é ela que escurece a imagem no fade-out do fim. */
+    private final Rectangle fadeOverlay = new Rectangle();
     private final Scene scene;
     private boolean cursorHidden = true;
     private boolean alwaysOnTopRequested = true;
@@ -41,11 +44,17 @@ public final class ShowWindow {
         this.imageView = new ImageView();
         this.imageView.setPreserveRatio(true);
         this.imageView.setSmooth(true);
-        StackPane root = new StackPane(imageView);
+        fadeOverlay.setFill(Color.BLACK);
+        fadeOverlay.setOpacity(0);
+        fadeOverlay.setMouseTransparent(true);
+        fadeOverlay.setManaged(false);
+        StackPane root = new StackPane(imageView, fadeOverlay);
         root.setStyle("-fx-background-color: #000000;");
         this.scene = new Scene(root, 1280, 720, Color.BLACK);
         this.imageView.fitWidthProperty().bind(scene.widthProperty());
         this.imageView.fitHeightProperty().bind(scene.heightProperty());
+        fadeOverlay.widthProperty().bind(scene.widthProperty());
+        fadeOverlay.heightProperty().bind(scene.heightProperty());
 
         this.stage = new Stage(StageStyle.UNDECORATED);
         this.stage.setScene(scene);
@@ -90,6 +99,14 @@ public final class ShowWindow {
 
     public ImageView imageView() {
         return imageView;
+    }
+
+    /**
+     * Opacidade da camada preta sobre o vídeo (0 = imagem normal, 1 = preta).
+     * O PlaybackService liga esta propriedade ao fade-out do fim do vídeo.
+     */
+    public javafx.beans.property.DoubleProperty fadeOpacityProperty() {
+        return fadeOverlay.opacityProperty();
     }
 
     public boolean isShowing() {

@@ -1,13 +1,19 @@
 package br.com.palco.ytdlp;
 
 import br.com.palco.core.AppPaths;
+import br.com.palco.core.Diag;
 import br.com.palco.core.AppSettings;
 import br.com.palco.core.ProcessResult;
 import br.com.palco.core.ProcessRunner;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -54,6 +60,7 @@ public final class YtDlp {
                     prefix = List.copyOf(candidate);
                     version = result.stdout().trim().lines().findFirst().orElse("");
                     description = String.join(" ", candidate) + " (v" + version + ")";
+                    startJsRuntimeDetection();
                     return prefix;
                 }
             } catch (IOException | InterruptedException e) {
@@ -118,6 +125,277 @@ public final class YtDlp {
     }
 
     /**
+     * Runtime de JavaScript para o yt-dlp (deno, node, quickjs ou bun). O YouTube
+     * passou a exigir um runtime de JS para extrair todos os formatos; sem ele,
+     * alguns vídeos ficam sem nenhum formato de vídeo ("Requested format is not
+     * available"). O pacote traz o QuickJS (bin/qjs), pequeno e sem instalação;
+     * deno, node e bun instalados na máquina também são aproveitados. Só entram
+     * os runtimes que existem e somente se o yt-dlp conhecer {@code --js-runtimes}.
+     */
+    public List<String> jsRuntimeOptions() {
+        List<String> cached = jsRuntimes;
+        if (cached != null) {
+            return cached;
+        }
+        startJsRuntimeDetection();
+        return List.of();
+    }
+
+    /**
+     * Descobre os runtimes em segundo plano: nenhuma chamada ao yt-dlp espera
+     * por esta detecção (a resolução do primeiro vídeo não pode atrasar).
+     */
+    public void startJsRuntimeDetection() {
+        if (!jsRuntimeDetectionStarted.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofVirtual().name("palco-ytdlp-js").start(() -> {
+            List<String> options = new ArrayList<>();
+            try {
+                if (supportsJsRuntimes()) {
+                    for (String runtime : List.of("deno", "node", "quickjs", "bun")) {
+                        String found = findRuntime(runtime);
+                        if (found != null) {
+                            options.add("--js-runtimes");
+                            options.add(found.equals(runtime) ? runtime : runtime + ":" + found);
+                        }
+                    }
+                    if (options.isEmpty()) {
+                        // Nenhum runtime instalado: baixa o QuickJS para bin/ (uma vez).
+                        String installed = provisionQuickJs();
+                        if (installed != null) {
+                            options.add("--js-runtimes");
+                            options.add("quickjs:" + installed);
+                        }
+                    }
+                }
+            } catch (RuntimeException ignored) {
+            }
+            if (!options.isEmpty()) {
+                Diag.log("ytdlp", "Runtime de JavaScript para o YouTube: "
+                        + String.join(" ", options).replace("--js-runtimes ", "").trim());
+            }
+            jsRuntimes = List.copyOf(options);
+        });
+    }
+
+    private volatile List<String> jsRuntimes;
+    private volatile Boolean jsRuntimesSupported;
+    private final java.util.concurrent.atomic.AtomicBoolean jsRuntimeDetectionStarted =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    private boolean supportsJsRuntimes() {
+        Boolean cached = jsRuntimesSupported;
+        if (cached != null) {
+            return cached;
+        }
+        boolean supported = false;
+        try {
+            ProcessResult help = runner.run(List.of(commandPrefix().get(0), "--help"), Duration.ofSeconds(8));
+            String text = (help.stdout() == null ? "" : help.stdout()) + (help.stderr() == null ? "" : help.stderr());
+            supported = text.contains("--js-runtimes");
+        } catch (IOException | InterruptedException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        jsRuntimesSupported = supported;
+        return supported;
+    }
+
+    /** Caminho (ou nome no PATH) do runtime, ou null se não estiver instalado. */
+    private String findRuntime(String runtime) {
+        for (String candidate : runtimeCandidates(runtime)) {
+            try {
+                ProcessResult result = runner.run(List.of(candidate, "--version"), Duration.ofSeconds(5));
+                if (result.ok()) {
+                    return candidate.equals(runtime) ? runtime : candidate;
+                }
+            } catch (IOException | InterruptedException e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+        return null;
+    }
+
+    private List<String> runtimeCandidates(String runtime) {
+        List<String> list = new ArrayList<>();
+        if (!"quickjs".equals(runtime)) {
+            list.add(runtime);
+        }
+        // Runtime empacotado com o aplicativo (Palco Studio\bin\qjs[.exe]) ou
+        // baixado pelo próprio app na pasta de dados.
+        String bundled = "quickjs".equals(runtime) ? (isWindows() ? "qjs.exe" : "qjs") : null;
+        if (bundled != null) {
+            for (String dir : List.of("bin", "tools", "")) {
+                Path candidate = dir.isEmpty() ? paths.appHome().resolve(bundled)
+                        : paths.appHome().resolve(dir).resolve(bundled);
+                if (Files.isRegularFile(candidate)) {
+                    list.add(candidate.toAbsolutePath().toString());
+                }
+            }
+            Path inData = paths.dataDir().resolve("bin").resolve(bundled);
+            if (Files.isRegularFile(inData)) {
+                list.add(inData.toAbsolutePath().toString());
+            }
+        }
+        if (isWindows()) {
+            String local = System.getenv("LOCALAPPDATA");
+            String profile = System.getenv("USERPROFILE");
+            String programFiles = System.getenv("ProgramFiles");
+            if ("node".equals(runtime)) {
+                if (programFiles != null) {
+                    list.add(programFiles + "\\nodejs\\node.exe");
+                }
+                if (local != null) {
+                    list.add(local + "\\Programs\\nodejs\\node.exe");
+                }
+            } else if ("deno".equals(runtime) && profile != null) {
+                list.add(profile + "\\.deno\\bin\\deno.exe");
+            } else if ("quickjs".equals(runtime)) {
+                if (programFiles != null) {
+                    list.add(programFiles + "\\qjs\\qjs.exe");
+                }
+                if (profile != null) {
+                    list.add(profile + "\\.qjs\\qjs.exe");
+                }
+            } else if ("bun".equals(runtime) && profile != null) {
+                list.add(profile + "\\.bun\\bin\\bun.exe");
+            }
+        } else {
+            if ("node".equals(runtime)) {
+                list.add("/usr/local/bin/node");
+                list.add("/usr/bin/node");
+            } else if ("deno".equals(runtime)) {
+                list.add("/usr/local/bin/deno");
+                list.add("/usr/bin/deno");
+            } else if ("quickjs".equals(runtime)) {
+                list.add("/usr/local/bin/qjs");
+                list.add("/usr/bin/qjs");
+            } else if ("bun".equals(runtime)) {
+                list.add("/usr/local/bin/bun");
+                list.add("/usr/bin/bun");
+            }
+        }
+        return list;
+    }
+
+    /** Versão do QuickJS (quickjs-ng) usada quando não há runtime de JavaScript instalado. */
+    static final String QUICKJS_VERSION = "v0.19.0";
+    static final String QUICKJS_BASE =
+            "https://github.com/quickjs-ng/quickjs/releases/download/" + QUICKJS_VERSION + "/";
+
+    /** Nome do arquivo do QuickJS para o sistema operacional e a arquitetura dados. */
+    static String quickJsAsset(String osName, String osArch) {
+        String os = osName == null ? "" : osName.toLowerCase(Locale.ROOT);
+        String arch = osArch == null ? "" : osArch.toLowerCase(Locale.ROOT);
+        boolean arm = arch.contains("aarch64") || arch.contains("arm64");
+        boolean x86 = arch.contains("x86_64") || arch.contains("amd64") || arch.contains("x64");
+        if (os.contains("win")) {
+            return x86 ? "qjs-windows-x86_64.exe" : null;
+        }
+        if (os.contains("mac") || os.contains("darwin")) {
+            return arm ? "qjs-darwin-arm64" : (x86 ? "qjs-darwin-x86_64" : null);
+        }
+        if (os.contains("linux")) {
+            return arm ? "qjs-linux-aarch64" : (x86 ? "qjs-linux-x86_64" : null);
+        }
+        return null;
+    }
+
+    /**
+     * Baixa o QuickJS (quickjs-ng, ~2 MB) para {@code <pasta do app>/bin/qjs[.exe]}
+     * (ou para a pasta de dados, se a do app não for gravável) quando não há
+     * runtime de JavaScript instalado. O YouTube exige um runtime de JS para
+     * liberar todos os formatos de vídeo; sem ele o yt-dlp só devolve storyboards
+     * e o erro é "Requested format is not available".
+     */
+    private String provisionQuickJs() {
+        String asset = quickJsAsset(System.getProperty("os.name"), System.getProperty("os.arch"));
+        if (asset == null) {
+            return null;
+        }
+        String name = isWindows() ? "qjs.exe" : "qjs";
+        Path dir = paths.appHome().resolve("bin");
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException e) {
+            dir = paths.dataDir().resolve("bin");
+        }
+        try {
+            Files.createDirectories(dir);
+        } catch (IOException e) {
+            return null;
+        }
+        if (!Files.isWritable(dir)) {
+            dir = paths.dataDir().resolve("bin");
+            try {
+                Files.createDirectories(dir);
+            } catch (IOException e) {
+                return null;
+            }
+            if (!Files.isWritable(dir)) {
+                return null;
+            }
+        }
+        Path target = dir.resolve(name);
+        Path tmp = dir.resolve(name + ".new");
+        try {
+            Files.deleteIfExists(tmp);
+            Diag.log("ytdlp", "Nenhum runtime de JavaScript encontrado; baixando QuickJS " + QUICKJS_VERSION
+                    + " (" + asset + ") para " + target);
+            HttpClient client = HttpClient.newBuilder()
+                    .connectTimeout(Duration.ofSeconds(15))
+                    .followRedirects(HttpClient.Redirect.NORMAL)
+                    .build();
+            HttpRequest request = HttpRequest.newBuilder(URI.create(QUICKJS_BASE + asset))
+                    .timeout(Duration.ofMinutes(2))
+                    .header("User-Agent", "PalcoStudio")
+                    .GET()
+                    .build();
+            HttpResponse<Path> response = client.send(request, HttpResponse.BodyHandlers.ofFile(tmp));
+            if (response.statusCode() != 200) {
+                Files.deleteIfExists(tmp);
+                Diag.log("ytdlp", "QuickJS: o GitHub respondeu " + response.statusCode() + " ao baixar " + asset);
+                return null;
+            }
+            if (Files.size(tmp) < 200_000) {
+                Files.deleteIfExists(tmp);
+                Diag.log("ytdlp", "QuickJS: o arquivo baixado parece incompleto");
+                return null;
+            }
+            tmp.toFile().setExecutable(true, false);
+            ProcessResult check = runner.run(List.of(tmp.toAbsolutePath().toString(), "--version"),
+                    Duration.ofSeconds(10));
+            if (!check.ok()) {
+                Files.deleteIfExists(tmp);
+                Diag.log("ytdlp", "QuickJS: o arquivo baixado não executou (--version)");
+                return null;
+            }
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException atomicFailed) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            target.toFile().setExecutable(true, false);
+            Diag.log("ytdlp", "QuickJS instalado em " + target + " (" + check.stdout().trim() + ")");
+            return target.toAbsolutePath().toString();
+        } catch (IOException | InterruptedException | RuntimeException e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+            }
+            Diag.log("ytdlp", "QuickJS: não foi possível baixar (" + e + ")");
+            return null;
+        }
+    }
+
+    /**
      * Cookies do navegador padrão do computador. Só é usado quando o YouTube pede
      * verificação anti-bot e o operador não configurou cookies próprios.
      */
@@ -153,6 +431,7 @@ public final class YtDlp {
      */
     public ProcessResult run(List<String> args, Duration timeout, java.util.function.BooleanSupplier cancelled) {
         List<String> cmd = new ArrayList<>(commandPrefix());
+        cmd.addAll(jsRuntimeOptions());
         cmd.addAll(args);
         try {
             return runner.run(cmd, timeout, cancelled);

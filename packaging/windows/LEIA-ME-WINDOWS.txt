@@ -7,8 +7,9 @@ O que e
 Palco Studio opera videos do YouTube em duas telas: a tela do operador
 (onde voce pesquisa, monta a fila, baixa, testa a previa e comanda tudo)
 e a tela do show (video em tela cheia, sem nenhum botao ou cursor).
-Tudo ja vem embutido no pacote: Java 21, JavaFX, VLC 3.0.21, yt-dlp e ffmpeg.
-Nao e preciso instalar nada.
+Tudo ja vem embutido no pacote: Java 21, JavaFX, VLC 3.0.21, yt-dlp, ffmpeg e
+QuickJS (o runtime de JavaScript que o YouTube exige). Nao e preciso instalar
+nada.
 
 Esta e a versao 1.0.0 - primeira e atual versao, com tudo o que o
 aplicativo faz hoje.
@@ -71,6 +72,21 @@ REPRODUCAO
   modo reserva, o espelho) passa por tres buffers em rodizio - um na
   tela, um pronto e um que o VLC esta escrevendo -, entao o VLC nunca
   sobrescreve o quadro que a interface ainda esta desenhando.
+- Fade-out no fim de todo video: nos ultimos 1,5 s o som e a imagem caem
+  suavemente ate zero (na previa, no talao e na aba Ao vivo) e o quadro
+  final fica preto, sem corte seco. Clipes curtos usam um fade
+  proporcional (nunca mais que a metade do video). O botao "Encerrar
+  show" tambem faz fade: som e imagem caem em 0,7 s antes de fechar o
+  talao.
+- Runtime de JavaScript (QuickJS): o YouTube passou a exigir um runtime
+  de JavaScript para liberar todos os formatos de video. Na primeira
+  vez que precisa, o aplicativo baixa o QuickJS sozinho (~2 MB, do
+  GitHub do quickjs-ng) para bin\qjs.exe, ao lado do executavel, e o usa
+  automaticamente (Deno, Node.js ou Bun instalados no computador tambem
+  sao aproveitados, antes do download). E preciso internet nessa
+  primeira vez. Se mesmo assim aparecer "Requested format is not
+  available", atualize o yt-dlp em Administracao > Avancado e reabra o
+  aplicativo.
 - Tocar na previa ou no show e SEMPRE online (em tempo real), mas quem
   fala com o YouTube e o Palco, nao o VLC: cada stream (video e, no DASH,
   o audio) e baixado pelo app para um buffer local (tmp\relay) e o VLC le
@@ -306,6 +322,15 @@ Problemas comuns
   cookies.txt exportado do seu navegador. Alguns videos especificos
   podem recusar a reproducao online: baixe o video ou use um arquivo do
   computador.
+- "Requested format is not available" ao tocar um video online: o YouTube
+  nao liberou nenhum formato para o yt-dlp, em geral porque falta o
+  runtime de JavaScript. O aplicativo baixa o QuickJS sozinho para
+  bin\qjs.exe na pasta do aplicativo (precisa de internet nessa primeira
+  vez); confirme no log (logs\palco.log) as linhas "QuickJS instalado em
+  ..." e "Runtime de JavaScript para o YouTube: quickjs:...". Se nao
+  aparecerem, atualize o yt-dlp em Administracao > Avancado, feche e
+  abra o aplicativo de novo. Como alternativa, baixe o video pela Fila e
+  toque do arquivo baixado.
 - Videos online nao iniciam, mas o audio do sistema esta mudo ou o
   volume da tela do show esta em 0: ajuste o volume na tela Ao vivo.
 - Sem som (na previa e no show) ou download falhando com "unable to
@@ -352,6 +377,7 @@ Licencas de terceiros (ver pasta licencas\)
 - OpenJFX (JavaFX) 21: GPLv2 com Classpath Exception.
 - VLC 3.0.21: GPLv2 ou posterior (arquivo VLC-COPYING.txt).
 - yt-dlp: Unlicense (dominio publico).
+- QuickJS (quickjs-ng): licenca MIT.
 - vlcj 4: GPLv3.
 - Jackson, SLF4J, JNA: Apache 2.0 / LGPL 2.1.
 

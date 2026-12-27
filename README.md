@@ -4,7 +4,7 @@ Aplicativo desktop em **Java 21 + JavaFX** para operar vídeos do YouTube em dua
 
 **Versão 1.0.0 — primeira e atual versão.** É a versão publicada no GitHub, com todas as funcionalidades abaixo.
 
-O pacote para **Windows 64 bits** já vem com Java 21 (Temurin JRE), JavaFX, VLC 3.0.21 portátil, yt-dlp e ffmpeg — não é preciso instalar nada.
+O pacote para **Windows 64 bits** já vem com Java 21 (Temurin JRE), JavaFX, VLC 3.0.21 portátil, yt-dlp, ffmpeg e QuickJS (o runtime de JavaScript que o YouTube passou a exigir) — não é preciso instalar nada.
 
 ![Tela Ao vivo com o mesmo quadro do show](docs/screenshots/03-ao-vivo.png)
 
@@ -14,8 +14,8 @@ Tudo fica na página de releases: **[github.com/eudesjustino/palco-studio/releas
 
 | Arquivo | Para quê |
 |---|---|
-| [`PalcoStudio-Windows-x64.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Windows-x64.zip) (197 MB) | Pacote pronto para Windows 64 bits. Extraia o ZIP e abra **`Palco Studio.exe`** (ou `Iniciar Palco Studio.bat`). |
-| [`PalcoStudio-Linux-x64.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Linux-x64.zip) (14 MB) | Pacote para Linux x64 (usa Java 21 e VLC do sistema). Execute `./iniciar-palco-studio.sh`. |
+| [`PalcoStudio-Windows-x64.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Windows-x64.zip) (~193 MB) | Pacote pronto para Windows 64 bits. Extraia o ZIP e abra **`Palco Studio.exe`** (ou `Iniciar Palco Studio.bat`). |
+| [`PalcoStudio-Linux-x64.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Linux-x64.zip) (~18 MB) | Pacote para Linux x64 (usa Java 21 e VLC do sistema). Execute `./iniciar-palco-studio.sh`. |
 | [`PalcoStudio-Plugin-1.0.0.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-Plugin-1.0.0.zip) | Plugin do navegador Chrome/Edge (também vem na pasta `plugin/` do pacote). |
 | [`PalcoStudio-1.0.0-fontes.zip`](https://github.com/eudesjustino/palco-studio/releases/download/v1.0.0/PalcoStudio-1.0.0-fontes.zip) | Código-fonte Maven + plugin. |
 
@@ -44,8 +44,10 @@ No Windows: extraia o ZIP, abra a pasta e dê dois cliques em **`Palco Studio.ex
 - **Reprodução online pelo relay local (buffer do próprio app)**: tocar no show ou na prévia é sempre em tempo real, mas quem fala com o YouTube é o Palco, não o VLC. Cada stream remoto (vídeo e, no DASH, o áudio) é baixado pelo app com User-Agent de navegador, `Range` e reconexão automática para um buffer local (`tmp/relay`), e o VLC lê de `http://127.0.0.1:<porta>/r/<sessão>/v` (e `/a`) como se fosse um arquivo. O vídeo começa assim que os primeiros bytes chegam ao buffer — o resto continua baixando enquanto toca, até 32 MB à frente; se a conexão cair no meio, o relay reconecta de onde parou sem o VLC perceber; arrastar a barra reinicia o download direto no ponto pedido (sem baixar o trecho intermediário). A escada de tentativas continua: (1) perfil padrão (DASH: vídeo + áudio em faixas separadas) e (2) MP4 H.264 único; esgotadas, aparece o aviso “Não foi possível tocar “Título” online. Verifique a conexão ou baixe o vídeo pela Fila para tocar do arquivo baixado.”. **O app nunca baixa o vídeo sozinho**: o download para a pasta de downloads só acontece pelo botão BAIXAR da Fila — o buffer do relay é temporário, apagado ao trocar de vídeo e ao fechar o app; e, quando o vídeo está baixado, tocar (na prévia ou no show) usa o arquivo baixado automaticamente.
 - **Vigia de início de 6 s**: se o player aceita o stream mas nada é lido (nem o relay baixa bytes novos) por 6 s, conta como falha e a escada continua; um stream lento que está carregando não é interrompido.
 - **Sem travamentos**: os comandos do VLC (pausar, retomar, arrastar a barra, volume) rodam numa fila própria de cada player, fora da thread da interface, e o player novo só é criado depois que o anterior termina de ser liberado. Parar e liberar um player acontecem sempre em sequência, na mesma fila (nunca stop e release ao mesmo tempo, de duas threads), para o VLC não ficar num estado em que nenhum vídeo seguinte toca. Se o arquivo (baixado ou do computador) falhar ao abrir, o app reabre uma vez com um player novo antes de avisar — e o aviso diz se falhou o arquivo local ou o online.
-- **Erro não deixa quadro antigo**: ao parar, encerrar ou dar erro, a imagem da prévia, do show e da aba Ao vivo é apagada (nada de quadro congelado atrás do aviso).
-- **Vale sempre o último pedido**: ao pedir outro vídeo, o pedido anterior é descartado na hora — a resolução do yt-dlp em andamento é encerrada (o processo é morto em vez de continuar consumindo rede) e o player antigo é solto antes do novo começar. Clicar de novo no mesmo vídeo que já está tocando ou carregando não reinicia nada (na prévia, o clique só retoma se estiver pausada). Se o VLC avisar “fim” muito antes do fim real do vídeo (o stream caiu no meio), o show não é encerrado: o app retoma do ponto em que o show começou (repetindo a tentativa em modo seek quando o show veio da prévia, ou tentando outro formato).
+- **Fade-out no fim de todo vídeo**: nos últimos 1,5 s de qualquer vídeo — prévia, tela do show, aba Ao vivo e espelho — o som e a imagem caem suavemente até zero e o quadro final fica preto, sem corte seco (o fade acompanha clipes curtos: nunca passa da metade da mídia). O tempo é configurável com `-Dpalco.fadeOutMs=N` (0 desliga). **Encerrar show** (o botão X da aba Ao vivo) também faz fade: som e imagem caem em 0,7 s antes de fechar o telão.
+- **Runtime de JavaScript para o YouTube (QuickJS baixado sozinho)**: o YouTube passou a exigir um runtime de JS para liberar todos os formatos; sem ele o yt-dlp só via storyboards e o app mostrava o erro cru “Requested format is not available”. Na primeira vez que precisa, o app baixa o **QuickJS** (quickjs-ng v0.19.0, ~2 MB, do GitHub do projeto) para `bin\qjs.exe` (Windows) ou `bin/qjs` (Linux) ao lado do aplicativo (ou para `bin/` na pasta de dados, se a do app não for gravável) e passa a usá-lo sozinho (`--js-runtimes quickjs:<caminho>`); Deno, Node.js ou Bun instalados no computador são aproveitados antes do download. O log mostra “QuickJS instalado em …” e “Runtime de JavaScript para o YouTube: quickjs:…”. Se ainda assim um vídeo falhar por formato, o aviso agora é uma frase clara (em vez do texto cru do yt-dlp) dizendo para atualizar o yt-dlp na Administração.
+- **Erro não deixa quadro antigo**: ao parar, encerrar ou dar erro, a imagem da prévia, do show e da aba Ao vivo é apagada (nada de quadro congelado atrás do aviso); quadros atrasados que cheguem depois de Parar ou de um erro são ignorados.
+- **Vale sempre o último pedido**: ao pedir outro vídeo, o pedido anterior é descartado na hora — a resolução do yt-dlp em andamento é encerrada (o processo é morto em vez de continuar consumindo rede) e o player antigo é solto antes do novo começar. Clicar de novo no mesmo vídeo que já está tocando ou carregando não reinicia nada (na prévia, o clique só retoma se estiver pausada). Se o VLC avisar “fim” muito antes do fim real do vídeo (o stream caiu no meio), o show não é encerrado: o app retoma do ponto em que o show começou (repetindo a tentativa em modo seek quando o show veio da prévia, ou tentando outro formato). Cada show começa sem estado do anterior (um erro de resolução online não cai mais no “reabrindo o arquivo local” do show passado).
 - **Abre rápido**: o primeiro item da fila já é resolvido ao abrir o app, cada linha da fila ao passar o mouse, o próximo vídeo da fila é preparado enquanto o atual toca, e a tela do show abre no instante do clique. No caminho online o VLC abre o relay imediatamente e aguarda os primeiros bytes dentro do próprio relay, de modo que o tempo de abertura do player corre em paralelo com o tempo de rede. A JVM usa G1 com 768 MB de heap.
 - **Download**: yt-dlp + ffmpeg (até 1080p, vídeo e áudio juntos num único MP4), progresso em porcentagem, cancelar, e pasta configurável com subpasta do dia (`2026-12-25`). Ao remover o item ou limpar a fila, o arquivo baixado é apagado.
 - **Cookies e verificação do YouTube**: quando o YouTube pede verificação (“confirme que você não é um robô”), o app usa automaticamente os cookies do navegador padrão do computador (Chrome, Edge, Firefox, Brave, Opera, Vivaldi ou Chromium), ou o arquivo escolhido na Administração.
@@ -108,7 +110,7 @@ O pacote inclui ainda o **ffmpeg** (`bin\ffmpeg.exe` no Windows), usado pelo yt-
 Requisitos: JDK 21, Maven 3.8+, VLC 3 (para tocar vídeos) e yt-dlp no PATH (ou `PALCO_YTDLP`).
 
 ```bash
-mvn test                 # 88 testes unitários (busca, buffer, quadro (LiveFrames), download, miniaturas, fila, fila persistente, API local, links, paths, settings, stream, processos)
+mvn test                 # 99 testes unitários (busca, buffer, quadro (LiveFrames), fade-out (FadeOut), runtime de JavaScript (QuickJsAsset), download, miniaturas, fila, fila persistente, API local, links, paths, settings, stream, processos)
 mvn -DskipTests package  # gera o jar em target/ (palco-studio-*.jar) e target/lib
 (cd plugin && bash build.sh)  # gera dist/plugin/PalcoStudio-Plugin-*.zip e copia plugin/ para os pacotes
 mvn -q -DskipTests compile
@@ -133,10 +135,13 @@ PalcoStudio-Windows-x64/
 ├── runtime/                   Eclipse Temurin JRE 21 (x64)
 ├── vlc/                       VLC 3.0.21 portátil (x64)
 ├── bin/yt-dlp.exe             yt-dlp
+├── bin/ffmpeg.exe             ffmpeg
 └── licencas/
 ```
 
 O launcher nativo (`packaging/launcher/launcher.c`) foi compilado com mingw-w64 e embute o ícone e a versão do produto; o fonte acompanha o repositório.
+
+O QuickJS (runtime de JavaScript exigido pelo YouTube) não vem no pacote: na primeira vez que precisa, o app o baixa sozinho (~2 MB, quickjs-ng v0.19.0) para `bin\qjs.exe` ao lado do executável (ou `bin/qjs` no Linux).
 
 Miniaturas: a imagem só é baixada quando o vídeo aparece num resultado de busca ou entra na fila e ainda não existe em cache; o cache em disco (`thumbnails\`) é limpo sozinho — sai o que ficou mais de 14 dias sem uso e, se passar de 800 imagens / 60 MB, as mais antigas são apagadas (o `ThumbnailService` roda essa limpeza ao iniciar e a cada 6 horas).
 
@@ -144,7 +149,7 @@ Dados do usuário no Windows: `%USERPROFILE%\.palco-studio\` (`settings.json`, `
 
 ## Limitações conhecidas
 
-- A reprodução **online** depende do yt-dlp e do YouTube: em redes de datacenter/VPN o YouTube costuma pedir verificação anti-bot; nesse caso use cookies (Administração) ou atualize `bin\yt-dlp.exe`. Vídeos baixados e arquivos do computador tocam offline sem essa dependência.
+- A reprodução **online** depende do yt-dlp e do YouTube: em redes de datacenter/VPN o YouTube costuma pedir verificação anti-bot; nesse caso use cookies (Administração) ou atualize `bin\yt-dlp.exe`. Vídeos baixados e arquivos do computador tocam offline sem essa dependência. O runtime de JavaScript vai no pacote (`bin\qjs.exe`); se aparecer “Requested format is not available”, atualize o yt-dlp em Administração e reinicie o app (o log registra `Runtime de JavaScript para o YouTube: quickjs:...`).
 - O sandbox de desenvolvimento é Linux ARM64 e não executa binários Windows; o pacote Windows foi validado por estrutura, classpath, versões dos jars (JavaFX `win`, nativos `win-x64`) e pelo mesmo conjunto de classes/bibliotecas executado no pacote Linux. O teste final em uma máquina Windows real é recomendado.
 - A aba **Ao vivo quadro a quadro** (decodificação única, três buffers) foi validada no pacote Linux, com vídeo online e arquivo local, junto com o modo tradicional (espelho); se o modo quadro a quadro não funcionar em algum vídeo ou máquina, o app passa sozinho ao modo tradicional (espelho com segundo player), e a opção pode ser desligada em Administração.
 - O plugin foi testado no sandbox com Chromium 156 real (botão na página do YouTube, popup, remoção, app fechado e troca de porta); vale confirmar uma vez no Chrome/Edge de um Windows real.

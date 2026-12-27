@@ -15,6 +15,8 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ProgressIndicator;
 import javafx.scene.control.Slider;
 import javafx.scene.image.ImageView;
+import javafx.scene.paint.Color;
+import javafx.scene.shape.Rectangle;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.StackPane;
@@ -135,7 +137,18 @@ public final class PreviewModal extends VBox {
                 ctx.playback.previewVideoProperty(), ctx.playback.previewLoadingProperty()));
         emptyOverlay.managedProperty().bind(emptyOverlay.visibleProperty());
 
-        surface.getChildren().addAll(previewImage, emptyOverlay, loadingOverlay);
+        // Fade-out do fim do vídeo: a imagem escurece junto com o som.
+        Rectangle previewFade = new Rectangle();
+        previewFade.setFill(Color.BLACK);
+        previewFade.setMouseTransparent(true);
+        // Fora do layout: a largura presa à do painel não pode realimentar o
+        // cálculo de tamanho do modal (ele cresceria a cada layout).
+        previewFade.setManaged(false);
+        previewFade.widthProperty().bind(surface.widthProperty());
+        previewFade.heightProperty().bind(surface.heightProperty());
+        previewFade.opacityProperty().bind(ctx.playback.previewFadeProperty());
+
+        surface.getChildren().addAll(previewImage, previewFade, emptyOverlay, loadingOverlay);
 
         // Informações do vídeo
         previewTitle.getStyleClass().add("now-title");

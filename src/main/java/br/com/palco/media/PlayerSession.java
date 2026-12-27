@@ -82,6 +82,16 @@ public final class PlayerSession {
     private volatile int desiredVolume = 80;
     private volatile boolean desiredMute;
     private volatile boolean released;
+    /** Duração da mídia atual (0 enquanto o VLC ainda não informou). */
+    private volatile long lengthMillis;
+    /** Fração do volume no fade-out do fim do vídeo (1.0 = volume normal). */
+    private volatile double fadeFactor = 1.0;
+    /** O fade do fim já está sendo descido por {@link #runFade()}. */
+    private volatile boolean fading;
+    /** Fade pedido pelo operador (ex.: "Encerrar show"): não depende da posição. */
+    private volatile boolean manualFade;
+    /** O operador mandou parar (botão Parar): não é fim de mídia. */
+    private volatile boolean stopRequested;
 
     /**
      * Fila de comandos de controle (pausar, retomar, buscar posição, volume,
@@ -163,6 +173,7 @@ public final class PlayerSession {
 
             @Override
             public void timeChanged(MediaPlayer mediaPlayer, long newTime) {
+                updateFade(newTime);
                 syncAudio();
                 applyDeferredSeek(newTime);
                 if (SEEK_DEBUG && seekTarget >= 0 && Math.abs(newTime - seekTarget) <= 1500) {
@@ -178,6 +189,7 @@ public final class PlayerSession {
 
             @Override
             public void lengthChanged(MediaPlayer mediaPlayer, long newLength) {
+                lengthMillis = newLength;
                 if (!released) {
                     listener.onLength(newLength);
                 }
@@ -228,6 +240,12 @@ public final class PlayerSession {
             return false;
         }
         this.desiredVolume = clamp(volume);
+        // Mídia nova: o fade do fim ainda não começou (o volume volta ao cheio).
+        this.lengthMillis = 0;
+        this.fadeFactor = 1.0;
+        this.fading = false;
+        this.manualFade = false;
+        this.stopRequested = false;
         this.deferredSeekTarget = startMillis > 0 && startBySeek ? startMillis : -1;
         List<String> startOptions = startMillis > 0 && !startBySeek
                 ? List.of(String.format(java.util.Locale.ROOT, ":start-time=%.3f", startMillis / 1000.0))
@@ -324,8 +342,89 @@ public final class PlayerSession {
             return;
         }
         try {
-            player.audio().setVolume(desiredVolume);
+            player.audio().setVolume(effectiveVolume());
             player.audio().setMute(desiredMute);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    /** Volume que o player deve estar usando agora: o desejado, já com o fade do fim. */
+    private int effectiveVolume() {
+        return FadeOut.volume(desiredVolume, fadeFactor);
+    }
+
+    /**
+     * Fade-out do fim do vídeo. O aviso de tempo do VLC chega a cada ~250 ms —
+     * grosso demais para um fade suave —, então aqui o fade só é armado e quem
+     * desce o volume é {@link #runFade()}, em passos de 40 ms lendo a posição.
+     */
+    private void updateFade(long newTime) {
+        if (silent || released || fading || manualFade || FadeOut.DEFAULT_MILLIS <= 0) {
+            return;
+        }
+        long len = lengthMillis;
+        if (len <= 0) {
+            return;
+        }
+        long span = FadeOut.span(len, FadeOut.DEFAULT_MILLIS);
+        if (newTime >= len - span - 250 && newTime < len) {
+            fading = true;
+            br.com.palco.core.Diag.log("play", "Fade-out do fim (" + name + "): volume e imagem caem nos últimos " + span + " ms");
+            Thread.ofVirtual().name("palco-fade-" + name).start(this::runFade);
+        }
+    }
+
+    /**
+     * Desce o volume (e só o volume: a imagem é escurecida pelas telas) até o
+     * fim da mídia, em passos de 40 ms. Sai quando a mídia termina, quando o
+     * player para/sai do estado de reprodução ou quando o operador volta para
+     * antes do trecho final (aí o volume volta ao cheio e o próximo aviso de
+     * tempo arma o fade outra vez).
+     */
+    private void runFade() {
+        long lastT = 0;
+        try {
+            while (!released && !manualFade) {
+                long len = lengthMillis;
+                if (len <= 0) {
+                    break;
+                }
+                long t = Math.max(0, player.status().time());
+                if (t > 0) {
+                    lastT = t;
+                } else {
+                    t = lastT;
+                }
+                double f = FadeOut.factor(t, len, FadeOut.DEFAULT_MILLIS);
+                if (Math.abs(f - fadeFactor) >= 0.005) {
+                    fadeFactor = f;
+                    applyAudio();
+                }
+                if (t >= len - 60) {
+                    fadeFactor = 0.0;
+                    applyAudio();
+                    br.com.palco.core.Diag.log("play", "Fade-out concluído (" + name + "): volume " + desiredVolume + " -> 0");
+                    break;
+                }
+                long span = FadeOut.span(len, FadeOut.DEFAULT_MILLIS);
+                if (f >= 1.0 && t < len - span - 250) {
+                    fading = false;
+                    break;
+                }
+                State state = player.status().state();
+                if (state != State.PLAYING && state != State.PAUSED) {
+                    // Fim da mídia (o VLC zera a posição ao terminar): o fade vai até o zero.
+                    if (!stopRequested && t >= len - span - 100 && fadeFactor > 0.0) {
+                        fadeFactor = 0.0;
+                        applyAudio();
+                        br.com.palco.core.Diag.log("play", "Fade-out concluído (" + name + "): volume " + desiredVolume + " -> 0");
+                    }
+                    break;
+                }
+                Thread.sleep(40);
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         } catch (RuntimeException ignored) {
         }
     }
@@ -340,7 +439,7 @@ public final class PlayerSession {
             return;
         }
         try {
-            if (player.audio().volume() != desiredVolume || player.audio().isMute() != desiredMute) {
+            if (player.audio().volume() != effectiveVolume() || player.audio().isMute() != desiredMute) {
                 applyAudio();
             }
         } catch (RuntimeException ignored) {
@@ -368,9 +467,15 @@ public final class PlayerSession {
     }
 
     public void stop() {
+        stopRequested = true;
         if (!released) {
             player.controls().stop();
         }
+    }
+
+    /** O operador mandou parar (e não é o fim natural da mídia). */
+    public boolean isStopRequested() {
+        return stopRequested;
     }
 
     /**
@@ -380,6 +485,7 @@ public final class PlayerSession {
      * congelava o app ao trocar de vídeo ou ao fechar a prévia/o show).
      */
     public void stopAsync() {
+        stopRequested = true;
         if (released) {
             return;
         }
@@ -447,6 +553,32 @@ public final class PlayerSession {
     public void setVolume(int volume) {
         desiredVolume = clamp(volume);
         applyAudio();
+    }
+
+    /**
+     * Fade-out do volume pedido pelo operador (ex.: botão "Encerrar show"):
+     * desce o som até zero em {@code millis}, sem depender da posição do vídeo
+     * (a imagem é escurecida por quem chamou). Depois disso o player é parado
+     * e liberado por quem pediu o fade.
+     */
+    public void fadeOutVolume(long millis) {
+        if (silent || released || millis <= 0) {
+            return;
+        }
+        manualFade = true;
+        long steps = Math.max(1, millis / 40);
+        Thread.ofVirtual().name("palco-fade-stop-" + name).start(() -> {
+            for (long i = 1; i <= steps && !released; i++) {
+                fadeFactor = Math.max(0.0, 1.0 - (double) i / (double) steps);
+                applyAudio();
+                try {
+                    Thread.sleep(40);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        });
     }
 
     public int volume() {

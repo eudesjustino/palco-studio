@@ -8,7 +8,9 @@ import br.com.palco.download.DownloadStore;
 import br.com.palco.media.relay.MediaRelay;
 import br.com.palco.media.relay.RelaySession;
 import br.com.palco.playlist.PlaylistService;
+import javafx.animation.Interpolator;
 import javafx.animation.KeyFrame;
+import javafx.animation.KeyValue;
 import javafx.animation.Timeline;
 import javafx.application.Platform;
 import javafx.beans.property.BooleanProperty;
@@ -32,6 +34,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -124,6 +127,17 @@ public final class PlaybackService {
     private final DoubleProperty showVolume = new SimpleDoubleProperty(80);
     private final BooleanProperty showMuted = new SimpleBooleanProperty(false);
     private final StringProperty showStatus = new SimpleStringProperty("Tela do show fechada");
+    /**
+     * Fade-out do fim do vídeo: escurecimento da imagem (0 = normal, 1 = preta)
+     * na prévia e no show. O som desce junto, no próprio player
+     * ({@link PlayerSession}).
+     */
+    private final DoubleProperty previewFade = new SimpleDoubleProperty(0);
+    private final DoubleProperty showFade = new SimpleDoubleProperty(0);
+    private final AtomicBoolean fadeLoopRunning = new AtomicBoolean();
+    /** Duração do fade-out do botão "Encerrar show" (som e imagem antes de fechar). */
+    private static final long STOP_FADE_MS = 700;
+    private boolean stopFadeRunning;
 
     private VlcEngine vlcEngine;
     private ImageView previewImageView;
@@ -251,10 +265,14 @@ public final class PlaybackService {
         // novo sobre a mesma superfície JavaFX.
         this.previewImageView = previewImageView;
         this.showMirrorImageView = showMirrorImageView;
+        // Fade-out do fim do vídeo: o telão escurece junto com o som.
+        if (showWindow != null) {
+            showWindow.fadeOpacityProperty().bind(showFade);
+        }
         // Modo quadro a quadro: a mesma imagem (o mesmo quadro) vai para a tela
         // do show e para a aba "Ao vivo". O listener roda na thread da interface.
         liveFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
-            if (!frameMode) {
+            if (!frameMode || showVideo.get() == null || !showActive.get()) {
                 return;
             }
             if (showWindow != null && showWindow.imageView() != null) {
@@ -267,17 +285,21 @@ public final class PlaybackService {
         // Prévia e espelho também usam os três buffers (nunca a superfície de
         // buffer único do vlcj, que deixava o vídeo quadriculado).
         previewFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
-            if (this.previewImageView != null) {
+            // Depois de "Parar" ou de um erro o player é liberado em segundo
+            // plano e ainda pode entregar um ou dois quadros: eles são
+            // ignorados para o quadro antigo não voltar atrás do aviso.
+            if (this.previewImageView != null && previewVideo.get() != null) {
                 this.previewImageView.setImage(newImage);
             }
         });
         showFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
-            if (!frameMode && showWindow != null && showWindow.imageView() != null) {
+            if (!frameMode && showWindow != null && showWindow.imageView() != null
+                    && showVideo.get() != null && showActive.get()) {
                 showWindow.imageView().setImage(newImage);
             }
         });
         mirrorFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
-            if (this.showMirrorImageView != null) {
+            if (this.showMirrorImageView != null && showVideo.get() != null && showActive.get()) {
                 this.showMirrorImageView.setImage(newImage);
             }
         });
@@ -415,6 +437,7 @@ public final class PlaybackService {
                         previewTime.set(millis);
                         previewBuffered.set(previewBuffer.update(millis, previewLength.get(), read));
                     });
+                    armFadeIfNeeded(previewLength.get(), millis);
                 }
 
                 @Override
@@ -480,6 +503,7 @@ public final class PlaybackService {
                         showTime.set(millis);
                         showBuffered.set(showBuffer.update(millis, showLength.get(), read));
                     });
+                    armFadeIfNeeded(showLength.get(), millis);
                 }
 
                 @Override
@@ -538,6 +562,109 @@ public final class PlaybackService {
         session.setMute(true);
         session.setVolume(0);
         return session;
+    }
+
+    /**
+     * Fade-out da imagem no fim do vídeo: o quadro escurece até preto junto
+     * com o som (o volume desce no {@link PlayerSession}). O aviso de tempo do
+     * VLC chega a cada ~250 ms, grosso demais para um escurecimento suave; por
+     * isso, ao entrar no trecho final, um laço próprio lê a posição a cada
+     * 50 ms e publica o escurecimento para as telas (telão, Ao vivo, prévia e
+     * espelho).
+     */
+    private void armFadeIfNeeded(long length, long millis) {
+        long span = FadeOut.span(length, FadeOut.DEFAULT_MILLIS);
+        if (span > 0 && millis >= length - span - 250 && millis < length
+                && fadeLoopRunning.compareAndSet(false, true)) {
+            Thread.ofVirtual().name("palco-fade-out").start(this::runFadeLoop);
+        }
+    }
+
+    private void runFadeLoop() {
+        try {
+            PlayerSession pPrev = null;
+            PlayerSession sPrev = null;
+            double pPrevFade = 0.0;
+            double sPrevFade = 0.0;
+            boolean logged = false;
+            while (true) {
+                PlayerSession ps = previewSession;
+                PlayerSession ss = showSession;
+                long pl = previewLength.get();
+                long sl = showLength.get();
+                boolean pIn = inFadeWindow(ps, pl);
+                boolean sIn = inFadeWindow(ss, sl);
+                double pf = fadeAt(ps, pl);
+                double sf = fadeAt(ss, sl);
+                // Fim da mídia: o VLC zera a posição e o quadro final (que já
+                // escureceu) ficaria claro de novo. Mantém o preto até o
+                // próximo play/stop, que zera o fade.
+                if (ps != null && ps == pPrev && pPrevFade > 0.3 && pf < pPrevFade
+                        && !ps.isPlaying() && !ps.isPaused() && !ps.isStopRequested()) {
+                    pf = 1.0;
+                }
+                if (ss != null && ss == sPrev && sPrevFade > 0.3 && sf < sPrevFade
+                        && !ss.isPlaying() && !ss.isPaused() && !ss.isStopRequested()) {
+                    sf = 1.0;
+                }
+                pPrev = ps;
+                sPrev = ss;
+                pPrevFade = pf;
+                sPrevFade = sf;
+                if (!logged) {
+                    logged = true;
+                    Diag.log("play", "Fade da imagem: iniciado (prévia=" + pIn + ", show=" + sIn + ")");
+                }
+                final double pFade = pf;
+                final double sFade = sf;
+                Platform.runLater(() -> {
+                    if (ps == previewSession) {
+                        previewFade.set(pFade);
+                    }
+                    if (ss == showSession && !stopFadeRunning) {
+                        showFade.set(sFade);
+                    }
+                });
+                if (!pIn && !sIn) {
+                    Diag.log("play", "Fade da imagem: concluído (prévia=" + Math.round(pf * 100)
+                            + "%, show=" + Math.round(sf * 100) + "%)");
+                    break;
+                }
+                Thread.sleep(50);
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } finally {
+            fadeLoopRunning.set(false);
+        }
+    }
+
+    /** O player está no trecho final do vídeo (onde a imagem escurece)? */
+    private static boolean inFadeWindow(PlayerSession session, long length) {
+        if (session == null || length <= 0 || FadeOut.DEFAULT_MILLIS <= 0) {
+            return false;
+        }
+        long span = FadeOut.span(length, FadeOut.DEFAULT_MILLIS);
+        long t = session.time();
+        if (t >= length - 40) {
+            return false;
+        }
+        if (t < length - span - 100) {
+            return false;
+        }
+        // Parado (fim da mídia ou player liberado) no trecho final: não fica lendo para sempre.
+        return session.isPlaying() || session.isPaused();
+    }
+
+    /**
+     * Escurecimento da imagem (0..1) para a posição atual do player. Quando a
+     * mídia termina dentro do trecho final, o quadro final fica preto (1.0).
+     */
+    private static double fadeAt(PlayerSession session, long length) {
+        if (session == null || length <= 0 || FadeOut.DEFAULT_MILLIS <= 0) {
+            return 0.0;
+        }
+        return FadeOut.dim(session.time(), length, FadeOut.DEFAULT_MILLIS);
     }
 
     /**
@@ -705,6 +832,7 @@ public final class PlaybackService {
         previewTime.set(0);
         previewLength.set(0);
         previewBuffered.set(0);
+        previewFade.set(0);
         previewTotalBytes = 0;
         previewAttempt = 0;
         previewLocalRetries = 0;
@@ -760,7 +888,13 @@ public final class PlaybackService {
                     // anterior aparecendo para o vídeo novo que falhou.
                     stopPreview();
                     resetPreviewSession();
-                    onError.accept(messageOf(e));
+                    // Nunca o texto cru do yt-dlp na tela: o operador vê uma
+                    // mensagem clara (o motivo técnico fica no log).
+                    boolean localVideo = video.isLocalFile()
+                            || (downloadStore != null && downloadStore.isDownloaded(video.id));
+                    onError.accept(localVideo ? previewFailureMessage(video, true)
+                            : isFormatError(e) ? formatFailureMessage(video)
+                            : previewFailureMessage(video, false));
                 });
                 return;
             }
@@ -1090,6 +1224,7 @@ public final class PlaybackService {
         previewTime.set(0);
         previewLength.set(0);
         previewBuffered.set(0);
+        previewFade.set(0);
         previewTotalBytes = 0;
         previewBuffer.reset();
         // Nada de quadro antigo parado atrás do aviso "Nenhum vídeo na prévia".
@@ -1111,6 +1246,17 @@ public final class PlaybackService {
         resetPreviewSession();
         stopPreview();
         onError.accept(message);
+    }
+
+    /**
+     * O YouTube não liberou nenhum formato tocável para o vídeo agora (o yt-dlp
+     * respondeu "Requested format is not available"): costuma ser passageiro
+     * (exige um runtime de JavaScript, ver {@link br.com.palco.ytdlp.YtDlp#jsRuntimeOptions()}).
+     */
+    private static String formatFailureMessage(Video video) {
+        String title = video == null || video.displayTitle() == null || video.displayTitle().isBlank()
+                ? "o vídeo" : "“" + video.displayTitle() + "”";
+        return "O YouTube não liberou os formatos de " + title + " agora. Tente de novo em instantes ou baixe o vídeo pela Fila.";
     }
 
     /** Mensagem de falha da prévia, conforme a origem que falhou (arquivo ou online). */
@@ -1197,6 +1343,13 @@ public final class PlaybackService {
         showSeekStart = false;
         showLocalRetries = 0;
         showFailureAttempt = -1;
+        // Pedido novo: nada do show anterior (local ou online) pode sobrar aqui —
+        // senão uma falha de resolução do vídeo novo era tratada como "reabrir o
+        // arquivo local" do vídeo anterior.
+        showStreamLocal = false;
+        showStreamFile = false;
+        showStream = null;
+        showFade.set(0);
         Diag.log("play", "Show: " + video.id + " — " + video.displayTitle());
         showVideo.set(video);
         showActive.set(true);
@@ -1361,6 +1514,7 @@ public final class PlaybackService {
                 showPlayStarted = true;
             }
             PlayerSession session = showSession;
+            showFade.set(0);
             boolean ok = session.play(source, volume, showStartMillis, showSeekStart);
             Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id) + ": VLC "
                     + (ok ? "aceitou o stream" : "recusou o stream"));
@@ -1391,10 +1545,12 @@ public final class PlaybackService {
         showTime.set(0);
         showLength.set(0);
         showBuffered.set(0);
+        showFade.set(0);
         showTotalBytes = 0;
         showBuffer.reset();
         showStatus.set("Tela do show fechada");
         showStream = null;
+        stopFadeRunning = false;
         clearShowImages();
         releaseShowSessions();
         if (showWindow != null) {
@@ -1719,7 +1875,36 @@ public final class PlaybackService {
         }
     }
 
+    /**
+     * Botão "Encerrar show". Com o vídeo no ar, o som e a imagem caem num
+     * fade-out curto antes de fechar o telão (sem corte seco); parado ou
+     * carregando, fecha na hora.
+     */
     public void showStop() {
+        if (stopFadeRunning) {
+            return;
+        }
+        PlayerSession session = showSession;
+        boolean onAir = session != null && showActive.get() && !showLoading.get()
+                && (showPlaying.get() || session.isPaused()) && showFade.get() < 0.98;
+        if (onAir) {
+            stopFadeRunning = true;
+            Diag.log("play", "Encerrar show: fade-out de " + STOP_FADE_MS + " ms");
+            session.fadeOutVolume(STOP_FADE_MS);
+            Timeline fade = new Timeline(new KeyFrame(Duration.millis(STOP_FADE_MS),
+                    new KeyValue(showFade, 1.0, Interpolator.EASE_IN)));
+            fade.setOnFinished(event -> {
+                stopFadeRunning = false;
+                stopShowNow();
+            });
+            fade.play();
+            return;
+        }
+        stopShowNow();
+    }
+
+    private void stopShowNow() {
+        stopFadeRunning = false;
         Video stopped = showVideo.get();
         Diag.log("play", "Show encerrado" + (stopped == null ? "" : " (" + stopped.id + ")"));
         showGen.incrementAndGet();
@@ -1739,6 +1924,7 @@ public final class PlaybackService {
         showTime.set(0);
         showLength.set(0);
         showBuffered.set(0);
+        showFade.set(0);
         showTotalBytes = 0;
         showBuffer.reset();
         showStatus.set("Tela do show fechada");
@@ -2024,9 +2210,22 @@ public final class PlaybackService {
         return previewBuffered;
     }
 
+    /** Escurecimento da imagem da prévia no fim do vídeo (0 = normal, 1 = preta). */
+    public DoubleProperty previewFadeProperty() {
+        return previewFade;
+    }
+
     /** Trecho já carregado do vídeo do show, em milissegundos. */
     public LongProperty showBufferedProperty() {
         return showBuffered;
+    }
+
+    /**
+     * Escurecimento da imagem no fim do vídeo (0 = normal, 1 = preta) para o
+     * telão, a aba Ao vivo e o espelho.
+     */
+    public DoubleProperty showFadeProperty() {
+        return showFade;
     }
 
     public LongProperty previewLengthProperty() {

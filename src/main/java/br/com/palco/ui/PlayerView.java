@@ -20,6 +20,7 @@ import javafx.scene.image.ImageView;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.StackPane;
+import javafx.scene.paint.Color;
 import javafx.scene.layout.VBox;
 import javafx.scene.shape.Rectangle;
 
@@ -431,7 +432,16 @@ public final class PlayerView extends VBox {
         imageView.setManaged(false);
         imageView.fitWidthProperty().bind(surface.widthProperty());
         imageView.fitHeightProperty().bind(surface.heightProperty());
-        surface.getChildren().add(imageView);
+        // Fade-out do fim do vídeo: o Ao vivo (e o espelho, no modo tradicional)
+        // escurece junto com o telão e com o som.
+        Rectangle fade = new Rectangle();
+        fade.setFill(Color.BLACK);
+        fade.setMouseTransparent(true);
+        fade.setManaged(false);
+        fade.widthProperty().bind(surface.widthProperty());
+        fade.heightProperty().bind(surface.heightProperty());
+        fade.opacityProperty().bind(ctx.playback.showFadeProperty());
+        surface.getChildren().addAll(imageView, fade);
         return surface;
     }
 
