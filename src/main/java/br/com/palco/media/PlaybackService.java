@@ -126,12 +126,20 @@ public final class PlaybackService {
     private static final long QUALITY_COOLDOWN_MS = 15_000;
     /** Quantas vezes a qualidade pode descer no mesmo vídeo (1080 → 720 → 480 → 360). */
     private static final int MAX_DOWNSHIFTS = 3;
-    /** Quantas vezes a qualidade pode subir no mesmo vídeo (rede sobrando). */
-    private static final int MAX_UPSHIFTS = 2;
+    /**
+     * Quantas vezes a qualidade pode subir no mesmo vídeo (rede sobrando). Precisa
+     * caber a escada inteira (360 → 480 → 720 → 1080 = 3 subidas): com 2, um vídeo
+     * que começava em 360p ficava preso em 720p mesmo com rede de sobra.
+     */
+    private static final int MAX_UPSHIFTS = 4;
     /** Buffer à frente (em segundos de vídeo) abaixo do qual a rede é considerada apertada. */
     private static final double QUALITY_LOW_BUFFER_S = 6.0;
-    /** Buffer à frente (s) e folga de banda exigidos para SUBIR a qualidade. */
+    /** Buffer à frente (s) exigido para SUBIR a qualidade. */
     private static final double QUALITY_GOOD_BUFFER_S = 15.0;
+    /** Folga mínima (rede ÷ necessidade) para começar um vídeo numa altura e para subir um degrau. */
+    private static final double START_SAFETY_X = 1.3;
+    private static final double QUALITY_UP_SAFETY_X = 1.15;
+    /** Folga mínima para subir quando não há tabela de necessidade para as alturas. */
     private static final double QUALITY_GOOD_SPEED_X = 2.0;
     /** Intervalo mínimo entre dois registros de "rede validada" no log. */
     private static final long NETWORK_LOG_INTERVAL_MS = 10_000;
@@ -200,6 +208,16 @@ public final class PlaybackService {
     private final IntegerProperty showManualQualityProperty = new SimpleIntegerProperty(0);
     /** Telemetria do show para a tela do operador: resolução, formato, taxa da rede, buffer e qualidade. */
     private final StringProperty showTelemetry = new SimpleStringProperty("");
+    /** Telemetria da prévia (modal do operador): resolução em uso, formato, taxa da rede, buffer e qualidade. */
+    private final StringProperty previewTelemetry = new SimpleStringProperty("");
+    /** Última medição usada na telemetria do show: repetida quando o quadro muda de resolução. */
+    private volatile double lastShowSpeed;
+    private volatile double lastShowNeed;
+    private volatile double lastShowAhead;
+    /** Última medição usada na telemetria da prévia: repetida quando o quadro muda de resolução. */
+    private volatile double lastPreviewSpeed;
+    private volatile double lastPreviewNeed;
+    private volatile double lastPreviewAhead;
     /**
      * Fade-out do fim do vídeo: escurecimento da imagem (0 = normal, 1 = preta)
      * na prévia e no show. O som desce junto, no próprio player
@@ -795,6 +813,7 @@ public final class PlaybackService {
             if (this.showMirrorImageView != null) {
                 this.showMirrorImageView.setImage(newImage);
             }
+            refreshShowTelemetryForFrame(oldImage, newImage);
         });
         // Prévia e espelho também usam os três buffers (nunca a superfície de
         // buffer único do vlcj, que deixava o vídeo quadriculado).
@@ -804,6 +823,7 @@ public final class PlaybackService {
             // ignorados para o quadro antigo não voltar atrás do aviso.
             if (this.previewImageView != null && previewVideo.get() != null) {
                 this.previewImageView.setImage(newImage);
+                refreshPreviewTelemetryForFrame(oldImage, newImage);
             }
         });
         showFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
@@ -811,6 +831,7 @@ public final class PlaybackService {
                     && showVideo.get() != null && showActive.get()) {
                 showWindow.imageView().setImage(newImage);
             }
+            refreshShowTelemetryForFrame(oldImage, newImage);
         });
         mirrorFrames.imageProperty().addListener((obs, oldImage, newImage) -> {
             if (this.showMirrorImageView != null && showVideo.get() != null && showActive.get()) {
@@ -1445,6 +1466,7 @@ public final class PlaybackService {
         previewStartPos = 0;
         previewDownshifts = 0;
         previewUpshifts = 0;
+        previewLastDownshiftAt = 0; // vídeo novo: a troca do vídeo anterior não conta nesta espera
         previewLowSpeedTicks = 0;
         previewGoodSpeedTicks = 0;
         previewFrames.clear();
@@ -1661,6 +1683,7 @@ public final class PlaybackService {
         closeRelay(previewRelay);
         previewRelay = relay;
         previewStream = stream;
+        updatePreviewTelemetry(0, 0, 0);
         long total = relay != null ? relay.totalBytes() : stream.totalBytes();
         previewTotalBytes = total;
         previewBuffer.start(total);
@@ -2060,9 +2083,11 @@ public final class PlaybackService {
      *   <li>rede apertada (entrega menos que o tempo real e o buffer à frente
      *       está curto) em dois avisos seguidos → desce um degrau
      *       (1080 → 720 → 480 → 360), no máximo 3 vezes por vídeo;</li>
-     *   <li>rede sobrando (entrega o dobro do necessário e o buffer à frente
-     *       passa de 15 s) em três avisos seguidos → sobe um degrau, até o
-     *       máximo da Administração, no máximo 2 vezes por vídeo.</li>
+     *   <li>rede sobrando para o próximo degrau (entrega a folga de
+     *       {@link #upMargin(int, int)} — 1,15x o tamanho real do próximo
+     *       degrau — e o buffer à frente passa de 15 s) em três avisos
+     *       seguidos → sobe um degrau, até o máximo da Administração, no
+     *       máximo 4 vezes por vídeo.</li>
      * </ul>
      * A validação (velocidade, necessidade, folga e buffer à frente) vai para o
      * palco.log a cada 10 s, e cada mudança de qualidade registra o motivo.
@@ -2085,6 +2110,8 @@ public final class PlaybackService {
         // Tela do operador: resolução, formato, taxa medida, taxa necessária e buffer, a cada segundo.
         if (show) {
             updateShowTelemetry(speed, need, aheadSec);
+        } else {
+            updatePreviewTelemetry(speed, need, aheadSec);
         }
         if (total <= 0 || lengthMs <= 0 || speed <= 0) {
             return;
@@ -2095,13 +2122,15 @@ public final class PlaybackService {
         long now = System.currentTimeMillis();
         boolean settled = now - qualityWatchArmedAt >= 3_500;
         boolean tight = margin < 1.15 && aheadSec < QUALITY_LOW_BUFFER_S;
-        boolean roomy = margin >= QUALITY_GOOD_SPEED_X && aheadSec >= QUALITY_GOOD_BUFFER_S;
+        int higher = nextHigherHeight(eff, maxHeight);
+        boolean roomy = higher > 0 && margin >= upMargin(eff, higher) && aheadSec >= QUALITY_GOOD_BUFFER_S;
         boolean manual = show && showManualQuality > 0;
 
         // Validação da rede no log (a cada 10 s), com o veredito do momento.
         if (settled && now - lastNetworkLogAt >= NETWORK_LOG_INTERVAL_MS) {
             lastNetworkLogAt = now;
-            String verdict = (tight ? "rede apertada" : roomy ? "rede boa" : "rede adequada")
+            boolean plenty = roomy || (higher == 0 && margin >= QUALITY_GOOD_SPEED_X && aheadSec >= QUALITY_GOOD_BUFFER_S);
+            String verdict = (tight ? "rede apertada" : plenty ? "rede boa" : "rede adequada")
                     + (manual ? " (qualidade manual)" : "");
             Diag.log("play", (show ? "Show " : "Prévia ") + video.id + ": rede validada — "
                     + kbPerSec(speed) + ", precisa de " + kbPerSec(need) + " (" + String.format(Locale.ROOT, "%.1fx", margin)
@@ -2126,7 +2155,6 @@ public final class PlaybackService {
         } else {
             previewLowSpeedTicks = ticks;
         }
-        int higher = nextHigherHeight(eff, maxHeight);
         int prevGood = show ? showGoodSpeedTicks : previewGoodSpeedTicks;
         int goodTicks = roomy && higher > 0 && upshifts < MAX_UPSHIFTS ? prevGood + 1 : 0;
         if (show) {
@@ -2165,10 +2193,12 @@ public final class PlaybackService {
      *
      * <p>Descer: rede entregando menos de 1,15x o necessário e buffer à frente
      * curto em 2 avisos seguidos (2 s), vídeo já andando, até 3 quedas por vídeo
-     * e nunca abaixo de 360p. Subir: rede entregando 2x o necessário e buffer à
-     * frente de 15 s em 3 avisos seguidos (3 s), posição >= 5 s, mais de 20 s
-     * por tocar, até 2 subidas por vídeo e nunca acima do máximo configurado.
-     * As duas direções exigem 3,5 s de medição e 15 s desde a última troca.</p>
+     * e nunca abaixo de 360p. Subir: rede entregando a folga do próximo degrau
+     * ({@link #upMargin(int, int)}: 1,15x o tamanho real dele — 360→480 1,92x,
+     * 480→720 2,3x, 720→1080 2,11x) e buffer à frente de 15 s em 3 avisos
+     * seguidos (3 s), posição >= 5 s, mais de 20 s por tocar, até 4 subidas por
+     * vídeo e nunca acima do máximo configurado. As duas direções exigem 3,5 s
+     * de medição e 15 s desde a última troca.</p>
      */
     static int qualityTarget(double margin, double aheadSec, int eff, int maxHeight, boolean settled,
                              long posMs, long lengthMs, int lowTicks, int goodTicks,
@@ -2177,7 +2207,8 @@ public final class PlaybackService {
             return 0;
         }
         boolean tight = margin < 1.15 && aheadSec < QUALITY_LOW_BUFFER_S;
-        boolean roomy = margin >= QUALITY_GOOD_SPEED_X && aheadSec >= QUALITY_GOOD_BUFFER_S;
+        int higher = nextHigherHeight(eff, maxHeight);
+        boolean roomy = higher > 0 && margin >= upMargin(eff, higher) && aheadSec >= QUALITY_GOOD_BUFFER_S;
         if (tight && lowTicks >= 2 && posMs >= 500 && downshifts < MAX_DOWNSHIFTS) {
             int lower = nextLowerHeight(eff);
             if (lower > 0) {
@@ -2426,7 +2457,12 @@ public final class PlaybackService {
         showBuffer.reset();
         showStatus.set(manual ? "Trocando para a qualidade " + height + "p (manual)..."
                 : (goingUp ? "Melhorando a qualidade (" : "Ajustando a qualidade ao vivo (") + height + "p)...");
-        resetShowSessions();
+        // O player NÃO é recriado na troca: o mesmo libmpv recebe o novo stream
+        // com loadfile (beginShowPlayback), mantendo o dispositivo de áudio
+        // aberto. Antes o player era liberado e criado de novo, o que fechava e
+        // reabria a saída de som e dava uma engasgada no áudio a cada troca
+        // (manual ou automática).
+        stopShowContentWatch();
         beginShowPlayback(gen, stream, relay);
     }
 
@@ -2516,6 +2552,9 @@ public final class PlaybackService {
         if (!showActive.get() || showVideo.get() == null) {
             return;
         }
+        lastShowSpeed = speed;
+        lastShowNeed = need;
+        lastShowAhead = aheadSec;
         StringBuilder sb = new StringBuilder(showFrameSize());
         sb.append(" · ").append(streamFormatLabel(showStream));
         if (speed > 0) {
@@ -2530,6 +2569,69 @@ public final class PlaybackService {
         int h = showQualityHeight;
         sb.append(" · ").append(h > 0 ? h + "p" : "—").append(showManualQuality > 0 ? " (manual)" : " (automática)");
         showTelemetry.set(sb.toString());
+    }
+
+    /**
+     * Troca de qualidade (manual ou automática) chega como um quadro novo com
+     * outra resolução. A telemetria é refeita na hora, com a última medição,
+     * para a tela do operador mostrar a resolução em uso sem esperar o próximo
+     * ciclo de avaliação da rede. Roda na thread da interface (listener da imagem).
+     */
+    private void refreshShowTelemetryForFrame(Image oldImage, Image newImage) {
+        if (newImage == null || oldImage == null || !showActive.get()) {
+            return;
+        }
+        if (Math.round(oldImage.getWidth()) == Math.round(newImage.getWidth())
+                && Math.round(oldImage.getHeight()) == Math.round(newImage.getHeight())) {
+            return;
+        }
+        updateShowTelemetry(lastShowSpeed, lastShowNeed, lastShowAhead);
+    }
+
+    /** Resolução do quadro que está na prévia (ou a aproximada pela altura, antes do primeiro quadro). */
+    private String previewFrameSize() {
+        Image img = previewImageView == null ? null : previewImageView.getImage();
+        if (img != null && img.getWidth() > 0 && img.getHeight() > 0) {
+            return Math.round(img.getWidth()) + "×" + Math.round(img.getHeight());
+        }
+        return resolutionFor(previewQualityHeight);
+    }
+
+    /** Linha da prévia no modal do operador: resolução em uso, formato, taxa da rede, buffer e qualidade. */
+    private void updatePreviewTelemetry(double speed, double need, double aheadSec) {
+        if (previewVideo.get() == null) {
+            previewTelemetry.set("");
+            return;
+        }
+        lastPreviewSpeed = speed;
+        lastPreviewNeed = need;
+        lastPreviewAhead = aheadSec;
+        StringBuilder sb = new StringBuilder(previewFrameSize());
+        sb.append(" · ").append(streamFormatLabel(previewStream));
+        if (speed > 0) {
+            sb.append(" · rede ").append(kbPerSec(speed));
+        }
+        if (need > 0) {
+            sb.append(" · precisa de ").append(kbPerSec(need));
+        }
+        if (aheadSec > 0) {
+            sb.append(" · buffer à frente ").append(String.format(Locale.ROOT, "%.1f s", aheadSec));
+        }
+        int h = previewQualityHeight;
+        sb.append(" · ").append(h > 0 ? h + "p" : "—").append(" (automática)");
+        previewTelemetry.set(sb.toString());
+    }
+
+    /** Telemetria da prévia refeita na hora em que o quadro muda de resolução (troca automática de qualidade). */
+    private void refreshPreviewTelemetryForFrame(Image oldImage, Image newImage) {
+        if (newImage == null || oldImage == null || previewVideo.get() == null) {
+            return;
+        }
+        if (Math.round(oldImage.getWidth()) == Math.round(newImage.getWidth())
+                && Math.round(oldImage.getHeight()) == Math.round(newImage.getHeight())) {
+            return;
+        }
+        updatePreviewTelemetry(lastPreviewSpeed, lastPreviewNeed, lastPreviewAhead);
     }
 
     /** Formato do stream em linguagem curta: "DASH (vídeo mp4 + áudio m4a)", "arquivo único mp4", "arquivo local MP4". */
@@ -2616,7 +2718,11 @@ public final class PlaybackService {
         previewBuffered.set(0);
         previewTotalBytes = 0;
         previewBuffer.reset();
-        resetPreviewSession();
+        // Mesma troca sem recriar o player da prévia: o áudio não corta.
+        stopPreviewContentWatch();
+        closeRelay(previewRelay);
+        previewRelay = null;
+        previewStream = null;
         resolveAndPlayPreview(video, previewGen.get(), 0);
     }
 
@@ -2631,20 +2737,68 @@ public final class PlaybackService {
         if (manual > 0) {
             return Math.min(manual, base);
         }
-        double bps = lastMeasuredBps;
-        if (bps <= 0 || base <= 480) {
-            return base;
+        return startHeightFor(lastMeasuredBps, base);
+    }
+
+    /**
+     * Taxa aproximada (bytes/s) que cada altura precisa para tocar em tempo
+     * real (H.264/DASH típico do YouTube: 1080p ≈ 4,4–5 Mbps, 720p ≈ 2,4 Mbps).
+     * Serve para decidir a altura inicial e a folga necessária para subir um
+     * degrau — antes os limites eram fixos e muito acima do necessário (1080p só
+     * começava com 2,4 MB/s, quando precisa de ~0,55 MB/s), o que prendia a
+     * qualidade automática numa resolução baixa em redes de 5–15 Mbps.
+     */
+    static double needBpsFor(int height) {
+        if (height >= 2160) {
+            return 2_200_000;
         }
-        if (bps < 700_000) {
-            return Math.min(base, 360);
+        if (height >= 1440) {
+            return 1_100_000;
         }
-        if (bps < 1_400_000) {
-            return Math.min(base, 480);
+        if (height >= 1080) {
+            return 550_000;
         }
-        if (bps < 2_400_000) {
-            return Math.min(base, 720);
+        if (height >= 720) {
+            return 300_000;
         }
-        return base;
+        if (height >= 480) {
+            return 150_000;
+        }
+        return 90_000; // 360p ou menos
+    }
+
+    /**
+     * Altura para começar um vídeo: a maior (até o máximo da Administração)
+     * cuja taxa necessária cabe com folga ({@link #START_SAFETY_X}) na
+     * velocidade medida. Sem medição, começa no máximo.
+     */
+    static int startHeightFor(double bps, int maxHeight) {
+        if (maxHeight <= 0 || bps <= 0) {
+            return maxHeight;
+        }
+        int best = Math.min(360, maxHeight);
+        int[] heights = {360, 480, 720, 1080, 1440, 2160};
+        for (int h : heights) {
+            if (h > maxHeight) {
+                break;
+            }
+            if (bps >= needBpsFor(h) * START_SAFETY_X) {
+                best = h;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Folga mínima (rede ÷ necessidade da qualidade atual) para subir de
+     * {@code eff} para {@code next}: o suficiente para a taxa que o próximo
+     * degrau precisa, com uma pequena margem — não "o dobro do necessário atual".
+     */
+    static double upMargin(int eff, int next) {
+        if (eff <= 0 || next <= 0) {
+            return QUALITY_GOOD_SPEED_X;
+        }
+        return Math.max(1.3, needBpsFor(next) / needBpsFor(eff) * QUALITY_UP_SAFETY_X);
     }
 
     /** Próximo degrau abaixo (1080 → 720 → 480 → 360); 0 quando não há mais para onde descer. */
@@ -2936,6 +3090,7 @@ public final class PlaybackService {
         closeRelay(previewRelay);
         previewRelay = null;
         previewStream = null;
+        previewTelemetry.set("");
         previewLoading.set(false);
         previewPlaying.set(false);
         previewVideo.set(null);
@@ -3088,6 +3243,7 @@ public final class PlaybackService {
         qualityPrepGen++;
         showDownshifts = 0;
         showUpshifts = 0;
+        showLastDownshiftAt = 0; // vídeo novo: a troca do vídeo anterior não conta nesta espera
         showLowSpeedTicks = 0;
         showGoodSpeedTicks = 0;
         showLocalRetries = 0;
@@ -4598,6 +4754,11 @@ public final class PlaybackService {
     /** Resolução, formato, taxa da rede, taxa necessária, buffer e qualidade do show, em tempo real. */
     public StringProperty showTelemetryProperty() {
         return showTelemetry;
+    }
+
+    /** Resolução em uso, formato, taxa da rede, buffer e qualidade da prévia, em tempo real (modal do operador). */
+    public StringProperty previewTelemetryProperty() {
+        return previewTelemetry;
     }
 
     public PlaylistService playlist() {

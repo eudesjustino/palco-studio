@@ -207,6 +207,15 @@ public final class PreviewModal extends VBox {
         }, ctx.playback.previewLoadingProperty(), ctx.playback.previewPlayingProperty(), ctx.playback.previewVideoProperty()));
 
         VBox infoRow = new VBox(4, previewTitle, previewMeta);
+        // Resolução em uso, formato, taxa da rede, buffer e qualidade (automática),
+        // em tempo real — a mesma linha que a aba "Ao vivo" mostra para o show.
+        Label previewTelemetry = new Label();
+        previewTelemetry.getStyleClass().add("show-telemetry");
+        previewTelemetry.setWrapText(true);
+        previewTelemetry.textProperty().bind(ctx.playback.previewTelemetryProperty());
+        previewTelemetry.visibleProperty().bind(ctx.playback.previewTelemetryProperty().isNotEmpty());
+        previewTelemetry.managedProperty().bind(previewTelemetry.visibleProperty());
+        infoRow.getChildren().add(previewTelemetry);
 
         // Barra de progresso arrastável
         HBox seekRow = buildSeekRow(previewTime, previewLength, previewSeek,

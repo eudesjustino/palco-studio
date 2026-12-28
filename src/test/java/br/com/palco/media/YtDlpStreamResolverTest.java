@@ -156,17 +156,25 @@ class YtDlpStreamResolverTest {
         // rede 3x o necessário, buffer à frente de 20 s, 3 avisos seguidos, 10 s de vídeo
         assertEquals(720, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
                 10_000, 60_000, 0, 3, 0, 0, 20_000));
-        assertEquals(1080, PlaybackService.qualityTarget(2.0, 15.0, 720, 1080, true,
+        // 720p → 1080p pede 2,1x a taxa do 720p (o 1080p precisa de ~1,85x mais), não "o dobro" fixo
+        assertEquals(1080, PlaybackService.qualityTarget(2.2, 15.0, 720, 1080, true,
                 10_000, 60_000, 0, 3, 0, 1, 20_000));
         // ainda sem avisos suficientes (2 s) ou cedo demais no vídeo
         assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
                 10_000, 60_000, 0, 2, 0, 0, 20_000));
         assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
                 4_000, 60_000, 0, 3, 0, 0, 20_000));
-        // perto do fim (menos de 20 s por tocar), ou já subiu 2 vezes
+        // perto do fim (menos de 20 s por tocar), ou já subiu o limite de vezes (4)
         assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
                 45_000, 60_000, 0, 3, 0, 0, 20_000));
         assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
+                10_000, 60_000, 0, 3, 0, 4, 20_000));
+        // um vídeo que começa em 360p consegue chegar a 1080p no mesmo vídeo (360 → 480 → 720 → 1080)
+        assertEquals(480, PlaybackService.qualityTarget(3.0, 20.0, 360, 1080, true,
+                10_000, 60_000, 0, 3, 0, 0, 20_000));
+        assertEquals(720, PlaybackService.qualityTarget(3.0, 20.0, 480, 1080, true,
+                10_000, 60_000, 0, 3, 0, 1, 20_000));
+        assertEquals(1080, PlaybackService.qualityTarget(3.0, 20.0, 720, 1080, true,
                 10_000, 60_000, 0, 3, 0, 2, 20_000));
         // no máximo da Administração não há para onde subir
         assertEquals(0, PlaybackService.qualityTarget(3.0, 20.0, 1080, 1080, true,
@@ -176,6 +184,35 @@ class YtDlpStreamResolverTest {
                 10_000, 60_000, 0, 3, 0, 0, 20_000));
         assertEquals(0, PlaybackService.qualityTarget(1.6, 20.0, 480, 1080, true,
                 10_000, 60_000, 0, 3, 0, 0, 20_000));
+    }
+
+    @Test
+    void alturaInicialSegueOTamanhoRealDeCadaQualidade() {
+        // tabela de necessidade: 1080p ≈ 550 KB/s, 720p ≈ 300 KB/s, 480p ≈ 150 KB/s, 360p ≈ 90 KB/s
+        assertEquals(550_000.0, PlaybackService.needBpsFor(1080));
+        assertEquals(300_000.0, PlaybackService.needBpsFor(720));
+        assertEquals(150_000.0, PlaybackService.needBpsFor(480));
+        assertEquals(90_000.0, PlaybackService.needBpsFor(360));
+        // sem medição: começa no máximo da Administração
+        assertEquals(1080, PlaybackService.startHeightFor(0, 1080));
+        // 10 Mbps (1,25 MB/s): 1080p precisa de 550 KB/s x 1,3 = 715 KB/s -> começa em 1080p
+        assertEquals(1080, PlaybackService.startHeightFor(1_250_000, 1080));
+        // 6 Mbps (750 KB/s): ainda 1080p
+        assertEquals(1080, PlaybackService.startHeightFor(750_000, 1080));
+        // 5 Mbps (625 KB/s): 720p (1080p pediria 715 KB/s)
+        assertEquals(720, PlaybackService.startHeightFor(625_000, 1080));
+        // 2 Mbps (250 KB/s): 480p
+        assertEquals(480, PlaybackService.startHeightFor(250_000, 1080));
+        // 0,5 Mbps (62 KB/s): piso de 360p
+        assertEquals(360, PlaybackService.startHeightFor(62_500, 1080));
+        // nunca passa do máximo da Administração
+        assertEquals(720, PlaybackService.startHeightFor(3_000_000, 720));
+        assertEquals(480, PlaybackService.startHeightFor(3_000_000, 480));
+        // folga para subir cada degrau: a taxa do PRÓXIMO degrau com margem, não o dobro fixo
+        assertEquals(2.3, PlaybackService.upMargin(480, 720), 0.01);
+        assertEquals(2.11, PlaybackService.upMargin(720, 1080), 0.01);
+        assertEquals(1.92, PlaybackService.upMargin(360, 480), 0.01);
+        assertTrue(PlaybackService.upMargin(1080, 1440) > 2.0);
     }
 
     @Test
