@@ -70,6 +70,21 @@ public interface PlaybackEngine {
      */
     boolean play(PlaybackSource source, int volume, long startMillis, boolean startBySeek);
 
+    /**
+     * Player armado: carrega a mídia já pausada no primeiro quadro, sem som,
+     * para o clique ser só {@link #resume()} (sem recarregar nem resolver de
+     * novo). Devolve {@code false} quando o motor não sabe armar — aí o clique
+     * segue o caminho normal.
+     */
+    default boolean cue(PlaybackSource source, int volume) {
+        return false;
+    }
+
+    /** Despausa (e devolve o som) a mídia armada com {@link #cue}. */
+    default boolean resume() {
+        return false;
+    }
+
     void togglePause();
 
     void pause();

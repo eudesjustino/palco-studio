@@ -11,6 +11,7 @@ import javafx.beans.value.ChangeListener;
 import javafx.collections.ListChangeListener;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Node;
 import javafx.scene.control.Button;
 import javafx.stage.FileChooser;
 import javafx.scene.control.Label;
@@ -28,6 +29,7 @@ import javafx.scene.layout.VBox;
 import javafx.scene.shape.Rectangle;
 import javafx.util.Duration;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -53,6 +55,13 @@ public final class QueueView extends VBox {
     /** Controles de download de cada linha da fila (vídeo -> barra/porcentagem/botão). */
     private final Map<String, DownloadUi> downloadUis = new HashMap<>();
     private final Map<String, String> titles = new ConcurrentHashMap<>();
+    /** Um selo de preparo por vídeo (reaproveitado a cada reconstrução da lista). */
+    private final Map<String, PrepBadge> prepBadges = new HashMap<>();
+    /** Espera a rolagem parar para recalcular as linhas visíveis no preparo. */
+    private final javafx.animation.PauseTransition prepDebounce =
+            new javafx.animation.PauseTransition(javafx.util.Duration.millis(150));
+    /** Teto de linhas visíveis informadas de uma vez. */
+    private static final int PREP_VISIBLE_MAX = 10;
 
     private static final class DownloadUi {
         final Video video;
@@ -150,11 +159,57 @@ public final class QueueView extends VBox {
         ctx.downloadStore.addListener(() -> Platform.runLater(this::rebuild));
         // O progresso do download aparece em tempo real na fila (venha ele da busca ou da própria fila).
         ctx.downloadService.addStateListener(progress -> Platform.runLater(() -> onDownloadEvent(progress)));
+        // Preparo preditivo: as linhas visíveis (e o próximo item, que o
+        // PlaybackService já coloca na frente) entram na fila de preparo; o
+        // resto da Fila é preparado em segundo plano.
+        prepDebounce.setOnFinished(event -> updatePrepWindow());
+        scroll.vvalueProperty().addListener((obs, old, value) -> prepDebounce.playFromStart());
+        scroll.viewportBoundsProperty().addListener((obs, old, value) -> prepDebounce.playFromStart());
+        visibleProperty().addListener((obs, was, now) -> {
+            if (now) {
+                Platform.runLater(this::updatePrepWindow);
+            } else {
+                ctx.playback.setQueueVisible(List.of());
+                ctx.playback.hoverPrep(null);
+            }
+        });
         rebuild();
     }
 
     public void onShown() {
         rebuild();
+        Platform.runLater(this::updatePrepWindow);
+    }
+
+    /**
+     * Informa ao preparo quais linhas da Fila estão visíveis, na ordem da
+     * tela. O próximo item da Fila (o que toca em seguida) e o resto ficam a
+     * cargo do PlaybackService.
+     */
+    private void updatePrepWindow() {
+        if (!isVisible() || scroll.getScene() == null) {
+            return;
+        }
+        javafx.geometry.Bounds viewport = scroll.localToScene(scroll.getBoundsInLocal());
+        if (viewport == null || viewport.getHeight() <= 0) {
+            return;
+        }
+        List<Video> items = ctx.playlist.items();
+        List<Video> visible = new ArrayList<>();
+        for (int i = 0; i < list.getChildren().size() && i < items.size(); i++) {
+            Node row = list.getChildren().get(i);
+            javafx.geometry.Bounds b = row.localToScene(row.getBoundsInLocal());
+            if (b == null || b.getHeight() <= 0) {
+                continue;
+            }
+            if (b.getMaxY() > viewport.getMinY() + 4 && b.getMinY() < viewport.getMaxY() - 4) {
+                visible.add(items.get(i));
+                if (visible.size() >= PREP_VISIBLE_MAX) {
+                    break;
+                }
+            }
+        }
+        ctx.playback.setQueueVisible(visible);
     }
 
     private void rebuild() {
@@ -186,11 +241,23 @@ public final class QueueView extends VBox {
         list.getChildren().clear();
         downloadUis.clear();
         if (!hasItems) {
+            prepBadges.clear();
+            ctx.playback.setQueueVisible(List.of());
             return;
         }
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        for (Video v : items) {
+            ids.add(v.id);
+        }
+        prepBadges.keySet().retainAll(ids);
         for (int i = 0; i < count; i++) {
             list.getChildren().add(buildRow(i, items.get(i), i == current, active));
         }
+        Platform.runLater(() -> {
+            list.applyCss();
+            list.layout();
+            updatePrepWindow();
+        });
     }
 
     private HBox buildRow(int index, Video video, boolean isCurrent, boolean showActive) {
@@ -309,6 +376,9 @@ public final class QueueView extends VBox {
             meta.getChildren().addAll(dot, viewsLabel);
         }
         info.getChildren().add(meta);
+        PrepBadge prepBadge = prepBadges.computeIfAbsent(video.id,
+                id -> new PrepBadge(ctx.playback.prepStateProperty(id)));
+        meta.getChildren().add(prepBadge);
 
         // ações
         Button up = Ui.iconButton("arrow-up", "Mover para cima", "btn", "btn-ghost", "btn-icon", "btn-small");
@@ -396,12 +466,17 @@ public final class QueueView extends VBox {
 
         row.getChildren().addAll(number, thumb, info, actions);
 
-        // Ao passar o mouse na linha, já prepara o link do vídeo: quando o
-        // operador clica em Prévia ou no show, o vídeo abre quase na hora.
+        // Ao passar o mouse na linha, o vídeo vai para a frente do preparo:
+        // quando o operador clica em Prévia ou no show, ele abre quase na hora.
         PauseTransition prefetchDelay = new PauseTransition(Duration.millis(150));
-        prefetchDelay.setOnFinished(event -> ctx.sourceBroker.prefetch(video));
+        prefetchDelay.setOnFinished(event -> ctx.playback.hoverPrep(video));
         row.setOnMouseEntered(event -> prefetchDelay.playFromStart());
-        row.setOnMouseExited(event -> prefetchDelay.stop());
+        row.setOnMouseExited(event -> {
+            prefetchDelay.stop();
+            if (!Hover.pointerInside(row)) {
+                ctx.playback.hoverPrep(null);
+            }
+        });
         return row;
     }
 

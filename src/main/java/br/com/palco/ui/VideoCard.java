@@ -37,6 +37,7 @@ public final class VideoCard extends HBox {
     private final ImageView imageView = new ImageView();
     private final Label queueBadge = new Label("NA FILA");
     private final Label downloadedBadge = new Label("BAIXADO");
+    private final PrepBadge prepBadge;
     private final Button queueButton;
     private final PauseTransition prefetchDelay = new PauseTransition(Duration.millis(120));
 
@@ -134,6 +135,8 @@ public final class VideoCard extends HBox {
             live.getStyleClass().add("row-live");
             meta.getChildren().addAll(dot, live);
         }
+        prepBadge = new PrepBadge(ctx.playback.prepStateProperty(video.id));
+        meta.getChildren().add(prepBadge);
 
         // ------------------------------------------------------------- ações
         Button previewButton = Ui.button("Prévia", "play", "btn", "btn-soft", "btn-compact");
@@ -174,12 +177,17 @@ public final class VideoCard extends HBox {
         refreshState();
         ctx.thumbnails.load(video, this::setThumbnail);
 
-        // Passar o mouse sobre um resultado já prepara o que ele precisa para
-        // abrir em menos de 1 s: o link (yt-dlp) e os primeiros segundos no
-        // cache local. Vale para qualquer resultado, não só os 3 primeiros.
-        prefetchDelay.setOnFinished(event -> ctx.playback.prepareSearchVideos(List.of(video)));
+        // Passar o mouse sobre um resultado o coloca na frente do preparo (link
+        // + janela de partida no cache local; com o show parado, o player já
+        // fica armado com ele). Vale para qualquer resultado visível.
+        prefetchDelay.setOnFinished(event -> ctx.playback.hoverPrep(video));
         setOnMouseEntered(event -> prefetchDelay.playFromStart());
-        setOnMouseExited(event -> prefetchDelay.stop());
+        setOnMouseExited(event -> {
+            prefetchDelay.stop();
+            if (!Hover.pointerInside(this)) {
+                ctx.playback.hoverPrep(null);
+            }
+        });
     }
 
     private void playPreview() {

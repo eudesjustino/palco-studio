@@ -64,12 +64,18 @@ public final class SearchView extends VBox {
     private final Set<String> seenIds = new HashSet<>();
     private final AtomicLong generation = new AtomicLong();
     private final PauseTransition bottomCheck = new PauseTransition(Duration.millis(260));
+    /** Espera a rolagem parar para recalcular o que está visível no preparo. */
+    private final PauseTransition prepDebounce = new PauseTransition(Duration.millis(150));
 
     /** A partir daqui (fração da rolagem) a próxima página já entra na lista. */
     private static final boolean DEBUG = Boolean.getBoolean("palco.search.debug");
     private static final double NEAR_END = 0.55;
     /** Fim da lista: se a próxima página ainda não chegou, mostra "carregando". */
     private static final double BOTTOM = 0.90;
+    /** Quantos cartões logo abaixo da dobra entram no preparo além dos visíveis. */
+    private static final int PREP_AHEAD_COUNT = 2;
+    /** Teto de cartões visíveis preparados de uma vez (telas muito altas). */
+    private static final int PREP_VISIBLE_MAX = 8;
 
     private String currentQuery = "";
     private int nextPage = 1;
@@ -172,6 +178,20 @@ public final class SearchView extends VBox {
                 ensureNext();
             }
         });
+        // Preparo preditivo: a cada parada da rolagem (ou mudança do tamanho
+        // da lista) o que está visível vai para a frente da fila de preparo e
+        // o que saiu da tela sai dela — rolar rápido não desperdiça banda.
+        prepDebounce.setOnFinished(event -> updatePrepWindow());
+        resultsScroll.vvalueProperty().addListener((obs, old, value) -> prepDebounce.playFromStart());
+        resultsScroll.viewportBoundsProperty().addListener((obs, old, value) -> prepDebounce.playFromStart());
+        visibleProperty().addListener((obs, was, now) -> {
+            if (now) {
+                Platform.runLater(this::updatePrepWindow);
+            } else {
+                ctx.playback.setSearchPrep(List.of(), List.of());
+                ctx.playback.hoverPrep(null);
+            }
+        });
 
         summaryLabel.getStyleClass().add("results-summary");
 
@@ -223,6 +243,8 @@ public final class SearchView extends VBox {
         seenIds.clear();
         cards.clear();
         resultsList.getChildren().clear();
+        ctx.playback.setSearchPrep(List.of(), List.of());
+        ctx.playback.hoverPrep(null);
         updateFooter();
 
         setSearchingUi(true);
@@ -375,11 +397,14 @@ public final class SearchView extends VBox {
         updateSummary();
 
         ctx.thumbnails.prefetch(fresh);
-        // Deixa os primeiros vídeos prontos para abrir quase instantaneamente:
-        // resolve o link e guarda os primeiros segundos no cache local (a busca
-        // não tem a pré-carga da Fila). Na primeira página valem os 3 primeiros;
-        // nas seguintes, só o primeiro.
-        ctx.playback.prepareSearchVideos(firstPage ? fresh : fresh.subList(0, Math.min(1, fresh.size())));
+        // Os cartões que ficaram visíveis (e os dois logo abaixo da dobra) já
+        // entram no preparo: link resolvido e janela de partida no cache local
+        // antes do clique. Vale para a primeira página e para as seguintes.
+        Platform.runLater(() -> {
+            resultsList.applyCss();
+            resultsList.layout();
+            updatePrepWindow();
+        });
 
         // Já deixa a próxima página sendo buscada em segundo plano.
         prefetchNext();
@@ -460,7 +485,39 @@ public final class SearchView extends VBox {
 
     public void onShown() {
         refreshCards();
+        Platform.runLater(this::updatePrepWindow);
         Platform.runLater(searchField::requestFocus);
+    }
+
+    /**
+     * Informa ao preparo o que está visível na lista (na ordem da tela) e o
+     * que vem logo abaixo da dobra. O que saiu da tela sai da fila de preparo.
+     */
+    private void updatePrepWindow() {
+        if (!isVisible() || cards.isEmpty() || resultsScroll.getScene() == null) {
+            return;
+        }
+        javafx.geometry.Bounds viewport = resultsScroll.localToScene(resultsScroll.getBoundsInLocal());
+        if (viewport == null || viewport.getHeight() <= 0) {
+            return;
+        }
+        List<Video> visible = new ArrayList<>();
+        List<Video> ahead = new ArrayList<>();
+        for (VideoCard card : cards) {
+            javafx.geometry.Bounds b = card.localToScene(card.getBoundsInLocal());
+            if (b == null || b.getHeight() <= 0) {
+                continue;
+            }
+            boolean onScreen = b.getMaxY() > viewport.getMinY() + 4 && b.getMinY() < viewport.getMaxY() - 4;
+            if (onScreen) {
+                if (visible.size() < PREP_VISIBLE_MAX) {
+                    visible.add(card.video());
+                }
+            } else if (b.getMinY() >= viewport.getMaxY() - 4 && ahead.size() < PREP_AHEAD_COUNT) {
+                ahead.add(card.video());
+            }
+        }
+        ctx.playback.setSearchPrep(visible, ahead);
     }
 
     // --------------------------------------------------------------- estados

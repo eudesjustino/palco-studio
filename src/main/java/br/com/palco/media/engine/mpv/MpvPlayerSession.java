@@ -392,6 +392,69 @@ public final class MpvPlayerSession implements PlaybackEngine {
         });
     }
 
+    /**
+     * Player armado: carrega a mídia já pausada no primeiro quadro e sem som
+     * (o mpv abre o arquivo, decodifica o primeiro quadro e fica parado no
+     * 0:00). {@link #resume()} despausa sem recarregar nada.
+     */
+    @Override
+    public boolean cue(PlaybackSource source, int volume) {
+        if (released || source == null) {
+            return false;
+        }
+        String target;
+        if (source.local()) {
+            target = source.localFile().toAbsolutePath().toString();
+        } else if (source.mediaUrl() != null && !source.mediaUrl().isBlank()) {
+            target = source.mediaUrl();
+        } else {
+            return false;
+        }
+        desiredVolume = clamp(volume);
+        lengthMillis = 0;
+        timeMillis = 0;
+        lastEmittedMs = -1;
+        fadeFactor = 1.0;
+        fading = false;
+        manualFade = false;
+        stopRequested = false;
+        fileLoaded = false;
+        audioOutputLogged = false;
+        pendingSeekMillis = -1;
+        try {
+            setPropertyString("start", "none");
+            setStringList("audio-files", source.hasAudio() && !silent ? source.audioUrl() : null);
+            if (!silent) {
+                setPropertyDouble("volume", effectiveVolume());
+                setPropertyFlag("mute", true); // armado: nada sai pelo alto-falante até o clique
+            }
+            setPropertyFlag("pause", true); // carrega pausado, no primeiro quadro
+            command("loadfile", target, "replace");
+            return true;
+        } catch (RuntimeException e) {
+            Diag.log("mpv", "[" + name + "] falha ao armar a mídia: " + e.getMessage());
+            return false;
+        }
+    }
+
+    @Override
+    public boolean resume() {
+        if (released) {
+            return false;
+        }
+        try {
+            if (!silent) {
+                setPropertyDouble("volume", effectiveVolume());
+                setPropertyFlag("mute", desiredMute);
+            }
+            setPropertyFlag("pause", false);
+            return true;
+        } catch (RuntimeException e) {
+            Diag.log("mpv", "[" + name + "] falha ao despausar a mídia armada: " + e.getMessage());
+            return false;
+        }
+    }
+
     @Override
     public void pause() {
         post(() -> {

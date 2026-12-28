@@ -164,17 +164,32 @@ public final class PlaybackService {
     private final ExecutorService queuePrefetchExecutor = Executors.newSingleThreadExecutor(
             r -> Thread.ofVirtual().name("palco-fila-prefetch").unstarted(r));
 
-    /** Quantos resultados de uma busca são preparados de antemão (link + primeiros segundos no cache local). */
-    static final int SEARCH_PREPARE_COUNT = 3;
-    /** Teto de tempo da pré-carga de um resultado da busca (quem está tocando não espera por ela). */
-    private static final long SEARCH_PREPARE_TIMEOUT_MS = 20_000;
-    /** Resultados da busca atual que devem ser preparados (o pedido mais novo vale). */
-    private final java.util.concurrent.atomic.AtomicReference<List<Video>> searchPrepareWanted =
+    /**
+     * Preparo preditivo (o trabalho que acontece antes do clique): um único
+     * worker resolve o link e guarda a janela de partida no cache local para o
+     * que tem mais chance de ser clicado — o cartão sob o mouse, o próximo da
+     * Fila, o que está visível na busca e, por último, o resto da Fila. Quem
+     * está tocando não espera por ele: um pedido mais urgente interrompe o
+     * atual no próximo bloco.
+     */
+    private final PrepQueue prepQueue = new PrepQueue();
+    private final Object prepLock = new Object();
+    private Thread prepWorker;
+    private volatile boolean prepClosed;
+    /** Vídeos com link resolvido e janela de partida no cache local. */
+    private final java.util.Set<String> prepReady = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    /** Estado de cada vídeo (para o selo "Pronto"/"Preparando" no cartão e na Fila). */
+    private final java.util.Map<String, PrepState> prepStates = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<String, ObjectProperty<PrepState>> prepStateProps =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Quando um preparo falhou (não insiste antes de {@link #PREP_RETRY_AFTER_MS}). */
+    private final java.util.Map<String, Long> prepFailedAt = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final long PREP_RETRY_AFTER_MS = 60_000;
+    /** Teto de tempo de um preparo (quem está tocando não espera por ele). */
+    private static final long PREP_TIMEOUT_MS = 20_000;
+    /** Linhas visíveis da Fila (a tela informa; o resto da Fila fica em segundo plano). */
+    private final java.util.concurrent.atomic.AtomicReference<List<Video>> queueVisible =
             new java.util.concurrent.atomic.AtomicReference<>(List.of());
-    /** Vídeos já preparados pela busca (não repete o trabalho enquanto a busca é a mesma). */
-    private final java.util.Set<String> searchPrepared = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private final java.util.concurrent.atomic.AtomicBoolean searchPrepareRunning =
-            new java.util.concurrent.atomic.AtomicBoolean();
 
     private final AtomicLong previewGen = new AtomicLong();
     private final AtomicLong showGen = new AtomicLong();
@@ -254,6 +269,28 @@ public final class PlaybackService {
     private PlaybackEngine previewSession;
     private PlaybackEngine showSession;
     private PlaybackEngine mirrorSession;
+    /**
+     * Player armado (cue): com o show parado, o vídeo mais provável (o do
+     * cartão sob o mouse ou o próximo da Fila) já fica carregado e pausado no
+     * primeiro quadro, num player do show que ainda não está no ar. O clique
+     * vira só "despausar e mostrar a janela" — sem resolver o link nem
+     * recarregar o player. Só um cue existe por vez, e só quando o show está
+     * parado e nada mais está tocando.
+     */
+    private PlaybackEngine cueSession;
+    private RelaySession cueRelay;
+    private ResolvedStream cueStream;
+    private Video cueVideo;
+    private int cueHeight;
+    private boolean cueFrameMode;
+    /** Invalida um armamento em andamento (outro vídeo, show iniciado, prévia aberta). */
+    private final AtomicLong cueGen = new AtomicLong();
+    private volatile String cuePending;
+    /** Vídeo sob o mouse (cartão da busca ou linha da Fila). */
+    private volatile Video cueHoverVideo;
+    private volatile String cueHoverId;
+    /** Id do próximo item da Fila (o que toca em seguida). */
+    private volatile String cueNextId;
     private ShowWindow showWindow;
     private volatile boolean engineAvailable;
     private String engineError = "Player ainda não inicializado.";
@@ -511,7 +548,7 @@ public final class PlaybackService {
             boolean keep = on || video.pinned;
             cache.pin(video.id, keep);
             if (on && downloadStore.find(video.id).isEmpty()) {
-                prefetchQueuedItem(video);
+                fullPrefetchQueued(video);
             }
         }
         Diag.log("play", "Modo culto " + (on ? "ligado: Fila inteira será guardada no cache local" : "desligado"));
@@ -536,7 +573,7 @@ public final class PlaybackService {
         cache.pin(video.id, keep);
         if (keep) {
             if (!video.isLocalFile() && downloadStore.find(video.id).isEmpty()) {
-                prefetchQueuedItem(video);
+                fullPrefetchQueued(video);
             }
             Diag.log("play", "Fila: " + video.id + " fixado no cache local");
         } else {
@@ -547,32 +584,38 @@ public final class PlaybackService {
 
     /**
      * Todo vídeo que entra na Fila (à mão, pelo plugin ou restaurado ao abrir o
-     * app) tem os primeiros megabytes pré-carregados em segundo plano. Quando o
-     * operador abre a prévia ou toca no show, o relay adota esses bytes e o
-     * vídeo abre quase na hora.
+     * app) entra também no preparo preditivo: o link é resolvido e a janela de
+     * partida fica no cache local antes do clique. O próximo item da Fila vai
+     * na frente; o resto é preparado em segundo plano, um por vez, para não
+     * disputar a banda com o vídeo que toca. Quando o operador abre a prévia
+     * ou toca no show, o relay adota esses bytes e o vídeo abre quase na hora.
      */
     private void watchQueueForPrefetch() {
         playlist.items().addListener((javafx.collections.ListChangeListener<Video>) change -> {
+            boolean changed = false;
             while (change.next()) {
                 if (change.wasAdded()) {
-                    for (Video video : change.getAddedSubList()) {
-                        prefetchQueuedItem(video);
-                    }
+                    changed = true;
                 }
                 if (change.wasRemoved()) {
+                    changed = true;
                     for (Video video : change.getRemoved()) {
                         // Um item substituído por ele mesmo (renomear, fixar) continua na Fila.
                         if (video == null || video.id == null || !playlist.contains(video.id)) {
                             forgetQueuedBuffer(video);
+                            if (video != null) {
+                                forgetPrep(video.id);
+                            }
                         }
                     }
                 }
             }
+            if (changed) {
+                refreshQueuePrep();
+            }
         });
         // A Fila restaurada na abertura já estava na lista quando este serviço nasceu.
-        for (Video video : new ArrayList<>(playlist.items())) {
-            prefetchQueuedItem(video);
-        }
+        refreshQueuePrep();
     }
 
     /**
@@ -598,29 +641,12 @@ public final class PlaybackService {
     }
 
     /**
-     * Enfileira a pré-carga de um item da Fila (ignora arquivos locais e vídeos
-     * já baixados, que não precisam de rede). O trabalho roda num único worker,
-     * um item depois do outro, para não disputar a banda com o vídeo que toca.
+     * A detecção do runtime de JavaScript pode terminar depois do primeiro item
+     * da Fila: o worker de preparo espera um pouco para o yt-dlp já sair com ele.
      */
-    private void prefetchQueuedItem(Video video) {
-        if (video == null || video.id == null || video.id.isBlank() || video.isLocalFile()) {
-            return;
-        }
-        if (downloadStore.find(video.id).isPresent()) {
-            return;
-        }
-        try {
-            queuePrefetchExecutor.submit(() -> prefetchQueuedItemNow(video));
-        } catch (java.util.concurrent.RejectedExecutionException ignored) {
-            // app fechando
-        }
-    }
-
-    private void prefetchQueuedItemNow(Video video) {
-        // O primeiro item do app pode chegar antes de a detecção do runtime de
-        // JavaScript terminar: espera um pouco para o yt-dlp já sair com ele.
+    private void awaitJsRuntimeForPrep() {
         long deadline = System.currentTimeMillis() + 8_000;
-        while (!resolver.jsRuntimeReady() && System.currentTimeMillis() < deadline) {
+        while (!resolver.jsRuntimeReady() && System.currentTimeMillis() < deadline && !prepClosed) {
             try {
                 Thread.sleep(100);
             } catch (InterruptedException e) {
@@ -628,114 +654,764 @@ public final class PlaybackService {
                 return;
             }
         }
-        if (!playlist.contains(video.id)) {
-            return; // saiu da fila enquanto esperava
+    }
+
+    // --------------------------------------------- preparo preditivo (antes do clique)
+
+    /** Estado de preparo de um vídeo: o que o selo do cartão e da Fila mostram. */
+    public enum PrepState {
+        /** Ainda não preparado: o clique resolve o link e baixa do zero. */
+        NONE,
+        /** Preparando agora (link + janela de partida). */
+        PREPARING,
+        /** Pronto: link resolvido e janela de partida no cache local — abre em menos de 1 s. */
+        READY
+    }
+
+    /**
+     * Tamanho-alvo da janela de partida: ~2 MB de vídeo+áudio, o que o player
+     * precisa para começar e continuar baixando enquanto toca. O resto do
+     * vídeo não é baixado aqui (isso é o download da Fila).
+     */
+    public static final long START_WINDOW_BYTES = 2_000_000L;
+    static final int START_WINDOW_MIN_SECONDS = 2;
+
+    /**
+     * Quantos segundos de vídeo valem a janela de partida numa altura: os
+     * ~2 MB de {@link #START_WINDOW_BYTES} divididos pelo que a altura consome
+     * por segundo ({@link #needBpsFor}), limitado por {@code capSeconds} (o
+     * ajuste de pré-carga da Administração). Assim a janela é sempre do mesmo
+     * tamanho em bytes: 1080p ~4 s, 720p ~7 s, 480p e 360p 10 s.
+     */
+    public static int startWindowSeconds(int height, int capSeconds) {
+        double need = needBpsFor(height);
+        int cap = Math.max(START_WINDOW_MIN_SECONDS, capSeconds);
+        long s = Math.round(START_WINDOW_BYTES / need);
+        return (int) Math.max(START_WINDOW_MIN_SECONDS, Math.min(cap, s));
+    }
+
+    /**
+     * A tela de busca informa o que está visível (na ordem da tela) e o que
+     * vem logo abaixo da dobra. O que saiu da tela sai da fila de preparo; o
+     * que entrou vai para a frente dela.
+     */
+    public void setSearchPrep(List<Video> visible, List<Video> ahead) {
+        List<PrepQueue.Demand> list = new ArrayList<>();
+        list.addAll(prepDemands("busca", ahead, PrepQueue.PRIORITY_AHEAD));
+        list.addAll(prepDemands("busca", visible, PrepQueue.PRIORITY_VISIBLE));
+        prepQueue.replace("busca", list);
+        kickPrep();
+    }
+
+    /** O mouse entrou num cartão ou linha da Fila (null = saiu): ele vai para a frente do preparo. */
+    public void hoverPrep(Video video) {
+        prepQueue.replace("mouse", video == null ? List.of()
+                : prepDemands("mouse", List.of(video), PrepQueue.PRIORITY_MOUSE));
+        cueHoverVideo = video;
+        cueHoverId = video == null ? null : video.id;
+        kickPrep();
+        if (video != null) {
+            stopCueLeaveDelay();
+            armCueIfReady(video);
+        } else {
+            // Ao sair do cartão, o "próximo da Fila" só é armado se o mouse não
+            // voltar a um cartão em 350 ms: evita ficar armando/desarmando à
+            // toa quando a lista se redesenha sob o ponteiro.
+            scheduleCueForCandidate();
         }
-        try {
-            ResolvedStream stream = resolveFor(video, initialQualityHeight(), false, () -> false, 0);
-            if (stream == null || stream.local() || stream.cacheKey() == null) {
-                return;
-            }
-            // Cache local (Fase C): guarda ~10 s de vídeo (ou o vídeo inteiro,
-            // no modo culto ou fixado). Espera até 30 s por item: se a rede
-            // estiver lenta, o download continua em segundo plano e o próximo
-            // item da Fila já começa.
-            br.com.palco.cache.MediaCache.PrefetchResult r = cachePrefetch(video, stream, 30_000);
-            Diag.log("play", "Fila: pré-carga de " + video.id + (r.complete() ? " completa" : r.bytes() > 0 ? " pronta" : " não iniciou")
-                    + " (" + (r.bytes() / (1024 * 1024)) + " MB no cache local, " + profileLabel(stream, null) + ")");
-        } catch (RuntimeException e) {
-            Diag.log("play", "Fila: pré-carga de " + video.id + " não iniciou (" + messageOf(e) + ")");
+    }
+
+    private javafx.animation.PauseTransition cueLeaveDelay;
+
+    /** Agenda o armado do candidato (próximo da Fila) para daqui a 350 ms. */
+    private void scheduleCueForCandidate() {
+        if (!Platform.isFxApplicationThread()) {
+            armCueForCandidate();
+            return;
+        }
+        if (cueLeaveDelay == null) {
+            cueLeaveDelay = new javafx.animation.PauseTransition(javafx.util.Duration.millis(350));
+            cueLeaveDelay.setOnFinished(event -> armCueForCandidate());
+        }
+        cueLeaveDelay.playFromStart();
+    }
+
+    private void stopCueLeaveDelay() {
+        if (cueLeaveDelay != null) {
+            cueLeaveDelay.stop();
         }
     }
 
     /**
-     * Prepara os primeiros resultados de uma busca: resolve o link e guarda os
-     * primeiros segundos no cache local, em segundo plano. A busca não tem a
-     * pré-carga da Fila — sem isto, o primeiro clique num resultado paga a
-     * resolução inteira (yt-dlp + primeiros bytes) antes de o player abrir.
-     * Vale para a prévia e para o "Tocar no show"; se o operador clicar em
-     * outro resultado, o pedido dele vale e este trabalho é só descartado.
+     * Arma o player para o vídeo mais provável agora (o cartão sob o mouse ou,
+     * sem mouse, o próximo da Fila), se ele já estiver pronto. Chamado quando o
+     * candidato muda (mouse sai do cartão, show encerra, fila muda).
      */
-    public void prepareSearchVideos(List<Video> results) {
-        List<Video> top = new ArrayList<>();
-        if (results != null) {
-            for (Video video : results) {
-                if (video == null || video.id == null || video.id.isBlank() || video.isLocalFile()) {
-                    continue;
+    private void armCueForCandidate() {
+        Video hovered = cueHoverVideo;
+        if (hovered != null) {
+            armCueIfReady(hovered);
+            return;
+        }
+        String id = cueNextId;
+        if (id == null) {
+            if (cueVideo != null && cueEligible(cueVideo)) {
+                disarmCue("outro vídeo em foco");
+            }
+            return;
+        }
+        for (Video v : playlist.items()) {
+            if (id.equals(v.id)) {
+                // Só mexe no player armado se o show está parado: durante um
+                // pedido de show (ou com vídeo no ar) o cue em uso não é tocado.
+                if (cueEligible(v)) {
+                    armCueIfReady(v);
                 }
-                if (downloadStore.find(video.id).isPresent()) {
-                    continue; // já está no disco: abre do arquivo
+                return;
+            }
+        }
+    }
+
+    /** A tela da Fila informa as linhas visíveis; o resto da Fila fica em segundo plano. */
+    public void setQueueVisible(List<Video> visible) {
+        queueVisible.set(visible == null ? List.of() : List.copyOf(visible));
+        refreshQueuePrep();
+    }
+
+    /**
+     * Recalcula o preparo da Fila: o próximo item (o que toca em seguida) na
+     * frente, as linhas visíveis depois e o resto em segundo plano. Chamado
+     * quando a Fila muda (item adicionado, removido, reordenado), quando o
+     * vídeo atual muda e quando a tela da Fila é aberta.
+     */
+    public void refreshQueuePrep() {
+        List<Video> items = new ArrayList<>(playlist.items());
+        int current = playlist.currentIndex();
+        List<Video> rest = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            if (i != current && i != current + 1) {
+                rest.add(items.get(i));
+            }
+        }
+        List<PrepQueue.Demand> list = new ArrayList<>();
+        list.addAll(prepDemands("fila", rest, PrepQueue.PRIORITY_BACKGROUND));
+        list.addAll(prepDemands("fila", queueVisible.get(), PrepQueue.PRIORITY_VISIBLE));
+        Video next = current + 1 < items.size() ? items.get(current + 1) : null;
+        if (next != null) {
+            list.addAll(prepDemands("fila", List.of(next), PrepQueue.PRIORITY_NEXT));
+        }
+        cueNextId = next == null ? null : next.id;
+        prepQueue.replace("fila", list);
+        kickPrep();
+        // O armado do próximo passa pelo mesmo atraso do hover: a Fila muda
+        // muito (inclusive ao pedir o show) e não pode desarmar o player em uso.
+        scheduleCueForCandidate();
+    }
+
+    /** O próximo item da Fila depois do atual (null quando o atual é o último). */
+    private Video nextQueueVideo() {
+        List<Video> items = playlist.items();
+        int next = playlist.currentIndex() + 1;
+        return next >= 0 && next < items.size() ? items.get(next) : null;
+    }
+
+    /** Estado de preparo do vídeo (para o selo do cartão e da Fila). */
+    public PrepState prepState(String videoId) {
+        if (videoId == null) {
+            return PrepState.NONE;
+        }
+        PrepState state = prepStates.get(videoId);
+        return state == null ? PrepState.NONE : state;
+    }
+
+    /** Propriedade observável do estado de preparo (o selo escuta esta). */
+    public javafx.beans.value.ObservableValue<PrepState> prepStateProperty(String videoId) {
+        String key = videoId == null ? "" : videoId;
+        return prepStateProps.computeIfAbsent(key, k -> new SimpleObjectProperty<>(prepState(k)));
+    }
+
+    /** Esquece o preparo de um vídeo (saiu da Fila, link recusado, busca nova). */
+    public void forgetPrep(String videoId) {
+        if (videoId == null) {
+            return;
+        }
+        prepReady.remove(videoId);
+        prepFailedAt.remove(videoId);
+        prepQueue.remove(videoId);
+        setPrepState(videoId, PrepState.NONE);
+    }
+
+    /**
+     * O clique num vídeo que ainda não está pronto: ele passa na frente de
+     * tudo no preparo (o clique em si segue o caminho normal e resolve o link
+     * na hora; o resolvedor compartilha o mesmo pedido em andamento).
+     */
+    public void prioritizePrep(Video video) {
+        if (video == null || video.id == null || video.id.isBlank()) {
+            return;
+        }
+        prepFailedAt.remove(video.id);
+        if (prepReady.contains(video.id)) {
+            return;
+        }
+        prepQueue.replace("clique", prepDemands("clique", List.of(video), PrepQueue.PRIORITY_MOUSE));
+        kickPrep();
+    }
+
+    /** Pedidos de uma origem, sem os que não precisam de rede ou já estão prontos. */
+    private List<PrepQueue.Demand> prepDemands(String origin, List<Video> videos, int priority) {
+        List<PrepQueue.Demand> list = new ArrayList<>();
+        if (videos == null) {
+            return list;
+        }
+        long now = System.currentTimeMillis();
+        for (Video video : videos) {
+            if (video == null || video.id == null || video.id.isBlank() || video.isLocalFile()) {
+                continue;
+            }
+            if (prepReady.contains(video.id) || downloadStore.find(video.id).isPresent()) {
+                continue; // já está pronto ou já está no disco: abre do arquivo
+            }
+            Long failed = prepFailedAt.get(video.id);
+            if (failed != null && now - failed < PREP_RETRY_AFTER_MS) {
+                continue; // falhou há pouco: não insiste
+            }
+            list.add(new PrepQueue.Demand(origin, video, priority));
+        }
+        return list;
+    }
+
+    private void kickPrep() {
+        if (prepClosed) {
+            return;
+        }
+        synchronized (prepLock) {
+            if (prepWorker == null || !prepWorker.isAlive()) {
+                prepWorker = Thread.ofVirtual().name("palco-preparo").start(this::runPrepLoop);
+            }
+            prepLock.notifyAll();
+        }
+    }
+
+    /** Um vídeo por vez, sempre o mais urgente; quem está tocando não espera por ele. */
+    private void runPrepLoop() {
+        while (!prepClosed) {
+            PrepQueue.Item item = prepQueue.peek();
+            if (item == null) {
+                synchronized (prepLock) {
+                    try {
+                        prepLock.wait(1000);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
                 }
-                top.add(video);
-                if (top.size() >= SEARCH_PREPARE_COUNT) {
-                    break;
+                continue;
+            }
+            if (prepReady.contains(item.videoId())) {
+                prepQueue.done(item);
+                continue;
+            }
+            boolean keep = prepareItem(item);
+            if (!keep) {
+                prepQueue.done(item);
+            } else {
+                // Interrompido (saiu da tela, algo mais urgente, vídeo abrindo): espera um
+                // pouco antes de tentar de novo, para não girar em falso.
+                synchronized (prepLock) {
+                    try {
+                        prepLock.wait(200);
+                    } catch (InterruptedException e) {
+                        return;
+                    }
                 }
             }
         }
-        List<String> ids = new ArrayList<>();
-        for (Video video : top) {
-            ids.add(video.id);
-        }
-        searchPrepared.retainAll(ids);
-        searchPrepareWanted.set(List.copyOf(top));
-        startSearchPrepare();
     }
 
-    private void startSearchPrepare() {
-        if (!searchPrepareRunning.compareAndSet(false, true)) {
+    /**
+     * O preparo não começa (e para no próximo bloco) enquanto um vídeo está
+     * abrindo no show ou na prévia, ou logo depois de o show cair de qualidade
+     * (rede apertada): quem está tocando não espera por ele.
+     */
+    private boolean prepBlocked() {
+        if (prepClosed) {
+            return true;
+        }
+        if (showActive.get() && showLoading.get()) {
+            return true;
+        }
+        if (previewSession != null && previewLoading.get()) {
+            return true;
+        }
+        if (showActive.get() && showPlaying.get() && showLastDownshiftAt > 0
+                && System.currentTimeMillis() - showLastDownshiftAt < 15_000) {
+            return true;
+        }
+        if (previewSession != null && previewPlaying.get() && previewLastDownshiftAt > 0
+                && System.currentTimeMillis() - previewLastDownshiftAt < 15_000) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Resolve o link e guarda a janela de partida no cache local. Devolve
+     * {@code true} quando foi interrompido (saiu da tela, apareceu algo mais
+     * urgente) e o item deve continuar na fila para ser retomado depois.
+     */
+    private boolean prepareItem(PrepQueue.Item item) {
+        Video video = item.video();
+        if (!prepQueue.contains(video.id)) {
+            return false;
+        }
+        if (prepBlocked()) {
+            return true; // tenta de novo daqui a pouco
+        }
+        setPrepState(video.id, PrepState.PREPARING);
+        long startedAt = System.nanoTime();
+        BooleanSupplier cancelled = () -> prepClosed || prepBlocked() || prepQueue.preempted(item);
+        int height = initialQualityHeight();
+        try {
+            // A detecção do runtime de JavaScript pode terminar depois do primeiro item.
+            awaitJsRuntimeForPrep();
+            if (cancelled.getAsBoolean()) {
+                restorePrepState(video.id);
+                return true;
+            }
+            ResolvedStream stream = resolveFor(video, height, false, cancelled, 0);
+            if (stream == null || stream.local() || stream.cacheKey() == null) {
+                if (cancelled.getAsBoolean()) {
+                    restorePrepState(video.id);
+                    return true;
+                }
+                prepFailedAt.put(video.id, System.currentTimeMillis());
+                restorePrepState(video.id);
+                return false;
+            }
+            if (cancelled.getAsBoolean()) {
+                restorePrepState(video.id);
+                return true;
+            }
+            AppSettings s = settings.get();
+            boolean full = cultoMode || video.pinned || cache.pinned(video.id);
+            int seconds = startWindowSeconds(height, s.cachePrefetchSeconds);
+            br.com.palco.cache.MediaCache.PrefetchResult r = cache.prefetch(stream.cacheKey(), video.title, stream,
+                    video.durationSeconds, seconds, false, br.com.palco.cache.MediaCache.PRIORITY_NORMAL,
+                    PREP_TIMEOUT_MS, cancelled);
+            if (r.cancelled() || cancelled.getAsBoolean()) {
+                restorePrepState(video.id);
+                return true;
+            }
+            if (r.bytes() <= 0) {
+                prepFailedAt.put(video.id, System.currentTimeMillis());
+                restorePrepState(video.id);
+                return false;
+            }
+            prepReady.add(video.id);
+            setPrepState(video.id, PrepState.READY);
+            long ms = (System.nanoTime() - startedAt) / 1_000_000;
+            Diag.log("play", "Preparo: " + video.id + " pronto em " + ms + " ms (janela de " + seconds + " s, "
+                    + (r.bytes() / 1024) + " KB no cache local, " + profileLabel(stream, null) + ")");
+            if (full) {
+                // Fixado ou modo culto: depois da janela, completa o vídeo em segundo plano.
+                submitFullPrefetch(video, stream);
+            }
+            maybeArmCue(video, stream, height);
+            return false;
+        } catch (RuntimeException e) {
+            if (cancelled.getAsBoolean()) {
+                restorePrepState(video.id);
+                return true;
+            }
+            prepFailedAt.put(video.id, System.currentTimeMillis());
+            restorePrepState(video.id);
+            Diag.log("play", "Preparo: " + video.id + " não iniciou (" + messageOf(e) + ")");
+            return false;
+        }
+    }
+
+    /** Preparo interrompido: volta para "sem preparo" (os bytes já baixados ficam no cache). */
+    private void restorePrepState(String videoId) {
+        if (!prepReady.contains(videoId)) {
+            setPrepState(videoId, PrepState.NONE);
+        }
+    }
+
+    private void setPrepState(String videoId, PrepState state) {
+        if (videoId == null || videoId.isBlank()) {
+            return;
+        }
+        if (state == PrepState.NONE) {
+            prepStates.remove(videoId);
+        } else {
+            prepStates.put(videoId, state);
+        }
+        ObjectProperty<PrepState> prop = prepStateProps.get(videoId);
+        if (prop == null) {
+            return;
+        }
+        if (Platform.isFxApplicationThread()) {
+            prop.set(state);
+        } else {
+            Platform.runLater(() -> prop.set(state));
+        }
+    }
+
+    /** Fixado ou modo culto: baixa o vídeo inteiro em segundo plano (fora do worker de preparo). */
+    private void submitFullPrefetch(Video video, ResolvedStream stream) {
+        try {
+            queuePrefetchExecutor.submit(() -> runFullPrefetch(video, stream));
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // app fechando
+        }
+    }
+
+    private void runFullPrefetch(Video video, ResolvedStream stream) {
+        try {
+            AppSettings s = settings.get();
+            br.com.palco.cache.MediaCache.PrefetchResult r = cache.prefetch(stream.cacheKey(), video.title,
+                    stream, video.durationSeconds, Math.max(1, s.cachePrefetchSeconds), true,
+                    br.com.palco.cache.MediaCache.PRIORITY_NORMAL, 0, () -> !playlist.contains(video.id));
+            Diag.log("play", "Fila: pré-carga completa de " + video.id
+                    + (r.complete() ? " concluída" : r.cancelled() ? " cancelada" : " parcial")
+                    + " (" + (r.bytes() / (1024 * 1024)) + " MB no cache local)");
+        } catch (RuntimeException e) {
+            Diag.log("play", "Fila: pré-carga completa de " + video.id + " falhou (" + messageOf(e) + ")");
+        }
+    }
+
+    /**
+     * Item fixado ou modo culto: garante o download completo em segundo plano.
+     * Se o item ainda não foi preparado, o próprio worker de preparo completa
+     * o vídeo depois da janela de partida; se já está pronto, começa aqui.
+     */
+    private void fullPrefetchQueued(Video video) {
+        if (video == null || video.id == null || video.id.isBlank() || video.isLocalFile()
+                || downloadStore.find(video.id).isPresent()) {
+            return;
+        }
+        if (!prepReady.contains(video.id)) {
+            refreshQueuePrep();
             return;
         }
         try {
-            Thread.ofVirtual().name("palco-busca-prepare").start(this::runSearchPrepare);
-        } catch (RuntimeException e) {
-            searchPrepareRunning.set(false);
+            queuePrefetchExecutor.submit(() -> {
+                try {
+                    ResolvedStream stream = resolveFor(video, initialQualityHeight(), false, () -> false, 0);
+                    if (stream != null && !stream.local() && stream.cacheKey() != null) {
+                        runFullPrefetch(video, stream);
+                    }
+                } catch (RuntimeException e) {
+                    Diag.log("play", "Fila: pré-carga completa de " + video.id + " não iniciou (" + messageOf(e) + ")");
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // app fechando
         }
     }
 
-    /** Um resultado por vez, na ordem da busca; para quando não há mais nada novo. */
-    private void runSearchPrepare() {
+    // ------------------------------------------------------ player armado (cue)
+
+    /** Um cue pronto para virar o show: a sessão já carregada, o relay e o stream. */
+    private record CuedShow(PlaybackEngine session, RelaySession relay, ResolvedStream stream, int height) {
+    }
+
+    /** O vídeo mais provável agora: o do cartão/linha sob o mouse ou, sem mouse, o próximo da Fila. */
+    private String cueCandidate() {
+        String hovered = cueHoverId;
+        return hovered != null ? hovered : cueNextId;
+    }
+
+    /**
+     * O cue só vale quando o show está parado, nada mais está tocando e o
+     * vídeo é o mais provável (cartão sob o mouse ou próximo da Fila). Fora
+     * disso, o clique segue o caminho normal (que já está preparado).
+     */
+    private boolean cueEligible(Video video) {
+        if (video == null || video.id == null || video.id.isBlank() || video.isLocalFile()) {
+            return false;
+        }
+        return cueIdle() && video.id.equals(cueCandidate());
+    }
+
+    /** Dá para (re)armar o player agora: motor libmpv, modo quadro a quadro, show parado e prévia calada. */
+    private boolean cueIdle() {
+        if (engineKind != PlaybackEngines.Kind.MPV) {
+            return false; // o VLC (reserva) não sabe armar; o clique segue o caminho normal
+        }
+        if (!frameMode) {
+            return false; // modo tradicional (player + espelho) segue o caminho normal
+        }
+        // "Show parado": nenhum vídeo no ar. O app mantém uma sessão do show
+        // ociosa desde o arranque (showSession != null sem showVideo), então a
+        // condição é showActive/showVideo, não a existência da sessão.
+        if (showActive.get() || showVideo.get() != null) {
+            return false;
+        }
+        // previewPlaying (e não previewSession.isPlaying()): a sessão da prévia
+        // continua "tocando" para o motor depois do stop até ser liberada.
+        return !previewPlaying.get();
+    }
+
+    /**
+     * Chamado pelo worker de preparo quando um vídeo fica pronto: se ele é o
+     * mais provável e o show está parado, carrega-o pausado no player do show
+     * (em segundo plano; o clique não espera por isto).
+     */
+    private void maybeArmCue(Video video, ResolvedStream stream, int height) {
+        if (stream == null || stream.local() || stream.cacheKey() == null || !cueEligible(video)) {
+            return;
+        }
+        if (cueVideo != null && !video.id.equals(cueVideo.id)) {
+            disarmCue("outro vídeo em foco");
+        }
+        if (video.id.equals(cuePending) || (cueVideo != null && video.id.equals(cueVideo.id))) {
+            return;
+        }
+        long gen = cueGen.incrementAndGet();
+        cuePending = video.id;
         try {
-            while (true) {
-                Video next = null;
-                for (Video video : searchPrepareWanted.get()) {
-                    if (!searchPrepared.contains(video.id)) {
-                        next = video;
-                        break;
+            executor.submit(() -> armCueWithRelay(video, stream, height, gen));
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            cuePending = null;
+        }
+    }
+
+    /**
+     * O vídeo mais provável já está pronto (link + janela no cache local): só
+     * falta carregá-lo pausado no player do show. Resolve pelo cache do
+     * resolvedor (sem rede) e arma em segundo plano.
+     */
+    private void armCueIfReady(Video video) {
+        if (video == null || video.id == null || video.id.isBlank() || !prepReady.contains(video.id)) {
+            return;
+        }
+        if (!cueIdle()) {
+            return;
+        }
+        if (cueVideo != null && !video.id.equals(cueVideo.id)) {
+            // O mouse passou para outro vídeo: o player armado do anterior sai
+            // antes (ele ocupa a sessão e o relay que o novo vai usar).
+            disarmCue("outro vídeo em foco");
+        }
+        if (!cueEligible(video)) {
+            return;
+        }
+        if (video.id.equals(cuePending) || (cueVideo != null && video.id.equals(cueVideo.id))) {
+            return;
+        }
+        long gen = cueGen.incrementAndGet();
+        cuePending = video.id;
+        try {
+            executor.submit(() -> {
+                try {
+                    if (gen != cueGen.get() || !cueEligible(video)) {
+                        return;
+                    }
+                    int height = initialQualityHeight();
+                    ResolvedStream stream = resolveFor(video, height, false, () -> cueGen.get() != gen, 0);
+                    if (stream == null || stream.local() || stream.cacheKey() == null) {
+                        return;
+                    }
+                    armCueWithRelay(video, stream, height, gen);
+                } catch (RuntimeException e) {
+                    Diag.log("play", "Preparo: player armado de " + video.id + " não iniciou (" + messageOf(e) + ")");
+                } finally {
+                    if (video.id.equals(cuePending)) {
+                        cuePending = null;
                     }
                 }
-                if (next == null) {
-                    return;
-                }
-                searchPrepared.add(next.id);
-                prepareSearchVideoNow(next);
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            cuePending = null;
+        }
+    }
+
+    /** Abre o relay do cue (sem recovery) e arma o player na thread da interface. */
+    private void armCueWithRelay(Video video, ResolvedStream stream, int height, long gen) {
+        RelaySession relay = null;
+        try {
+            if (gen != cueGen.get() || !cueEligible(video)) {
+                return;
             }
+            long openedAt = System.nanoTime();
+            // Sem recovery: se o link cair antes do clique, o cue é descartado
+            // e o clique resolve de novo pelo caminho normal.
+            relay = relay().open(stream, null);
+            boolean ready = relay.awaitReady(RELAY_START_WAIT_MS);
+            if (!ready || relay.error() != null) {
+                relay.closeAsync();
+                return;
+            }
+            if (gen != cueGen.get() || !cueEligible(video)) {
+                relay.closeAsync();
+                return;
+            }
+            RelaySession finalRelay = relay;
+            long ms = (System.nanoTime() - openedAt) / 1_000_000;
+            Platform.runLater(() -> armCueOnFx(video, stream, height, gen, finalRelay, ms));
+        } catch (RuntimeException e) {
+            if (relay != null) {
+                relay.closeAsync();
+            }
+            Diag.log("play", "Preparo: player armado de " + video.id + " não abriu (" + messageOf(e) + ")");
         } finally {
-            searchPrepareRunning.set(false);
-            // Chegou outra busca enquanto este worker terminava? Começa de novo.
-            for (Video video : searchPrepareWanted.get()) {
-                if (!searchPrepared.contains(video.id)) {
-                    startSearchPrepare();
-                    break;
-                }
+            if (video.id.equals(cuePending)) {
+                cuePending = null;
             }
         }
     }
 
-    private void prepareSearchVideoNow(Video video) {
+    private void armCueOnFx(Video video, ResolvedStream stream, int height, long gen, RelaySession relay, long ms) {
+        if (gen != cueGen.get() || !cueEligible(video)) {
+            relay.closeAsync();
+            return;
+        }
+        boolean mode = settings.get() == null || settings.get().showMirrorFrameExact;
+        frameMode = mode;
+        PlaybackEngine session = null;
         try {
-            ResolvedStream stream = resolveFor(video, initialQualityHeight(), false, () -> false, 0);
-            if (stream == null || stream.local() || stream.cacheKey() == null) {
+            session = newShowSession(); // listeners inertes enquanto showSession == null
+            if (!session.cue(PlaybackSource.online(relay.videoUrl(), relay.audioUrl(), relay.totalBytes()), 0)) {
+                dispose(session);
+                relay.closeAsync();
                 return;
             }
-            AppSettings s = settings.get();
-            long seconds = Math.max(1, s.cachePrefetchSeconds);
-            br.com.palco.cache.MediaCache.PrefetchResult r = cache.prefetch(stream.cacheKey(), video.title, stream,
-                    video.durationSeconds, seconds, false, br.com.palco.cache.MediaCache.PRIORITY_NORMAL,
-                    SEARCH_PREPARE_TIMEOUT_MS, () -> false);
-            Diag.log("play", "Busca: pré-carga de " + video.id + (r.complete() ? " completa" : r.bytes() > 0 ? " pronta" : " não iniciou")
-                    + " (" + (r.bytes() / (1024 * 1024)) + " MB no cache local, " + profileLabel(stream, null) + ")");
         } catch (RuntimeException e) {
-            Diag.log("play", "Busca: pré-carga de " + video.id + " não iniciou (" + messageOf(e) + ")");
+            dispose(session);
+            relay.closeAsync();
+            Diag.log("play", "Preparo: player armado de " + video.id + " falhou (" + messageOf(e) + ")");
+            return;
+        }
+        cueSession = session;
+        cueRelay = relay;
+        cueStream = stream;
+        cueVideo = video;
+        cueHeight = height;
+        cueFrameMode = mode;
+        Diag.log("play", "Preparo: player armado com " + video.id + " (primeiros bytes em " + ms + " ms, "
+                + profileLabel(stream, relay) + ") — o clique só despausa");
+    }
+
+    /** Descarta o player armado (sem tocar). */
+    private void disarmCue(String why) {
+        cueGen.incrementAndGet();
+        cuePending = null;
+        PlaybackEngine session = cueSession;
+        RelaySession relay = cueRelay;
+        Video video = cueVideo;
+        cueSession = null;
+        cueRelay = null;
+        cueStream = null;
+        cueVideo = null;
+        cueHeight = 0;
+        if (session != null) {
+            dispose(session);
+        }
+        closeRelay(relay);
+        if (video != null) {
+            Diag.log("play", "Preparo: player armado com " + video.id + " descartado (" + why + ")");
+        }
+    }
+
+    /**
+     * O clique: o cue vira o show quando é exatamente o vídeo pedido, do
+     * início, na mesma altura e no mesmo modo de quadro. Qualquer diferença
+     * descarta o cue e o show segue o caminho normal.
+     */
+    private CuedShow takeCueForShow(Video video, long wanted) {
+        PlaybackEngine session = cueSession;
+        Video cued = cueVideo;
+        RelaySession relay = cueRelay;
+        if (session == null || cued == null || video == null || relay == null
+                || !cueMatches(cued.id, video.id, wanted, cueHeight, showQualityHeight, cueFrameMode, frameMode,
+                relay.error() == null)) {
+            return null;
+        }
+        CuedShow show = new CuedShow(session, relay, cueStream, cueHeight);
+        cueSession = null;
+        cueRelay = null;
+        cueStream = null;
+        cueVideo = null;
+        cueHeight = 0;
+        cueGen.incrementAndGet();
+        return show;
+    }
+
+    /**
+     * O player armado serve para este pedido? Só quando é o mesmo vídeo, do
+     * início, na mesma altura e no mesmo modo de quadro, com o relay são.
+     * Função pura, para teste.
+     */
+    static boolean cueMatches(String cuedId, String wantedId, long wantedMillis, int cuedHeight, int wantedHeight,
+                              boolean cuedFrameMode, boolean frameMode, boolean relayHealthy) {
+        return cuedId != null && cuedId.equals(wantedId) && wantedMillis == 0
+                && cuedHeight == wantedHeight && cuedFrameMode == frameMode && relayHealthy;
+    }
+
+    /** O cue virou o show: a sessão já carregada passa a ser a do show (só falta despausar). */
+    private void promoteCue(Video video, CuedShow cued) {
+        showSession = cued.session();
+        showRelay = cued.relay();
+        showStream = cued.stream();
+        showStreamLocal = false;
+        showStreamFile = false;
+        showQualityHeight = cued.height();
+        showQualityHeightProperty.set(showQualityHeight);
+        openShowMediaSession(video);
+        Diag.log("play", "Show " + video.id + ": player armado — vídeo já carregado, só despausa ("
+                + cued.relay().describe() + ")");
+    }
+
+    /**
+     * Início do show a partir do player armado: a mídia já está carregada e
+     * pausada no primeiro quadro; aqui só sobe o volume, despausa e ligam-se
+     * os vigias — o mesmo pós-início de {@link #beginShowPlayback}.
+     */
+    private void beginCuedShowPlayback(long gen) {
+        if (gen != showGen.get()) {
+            return;
+        }
+        PlaybackEngine session = showSession;
+        if (session == null) {
+            handleShowFailure("O player do show não está disponível.");
+            return;
+        }
+        AppSettings s = settings.get();
+        long total = showRelay != null ? showRelay.totalBytes()
+                : (showStream != null ? showStream.totalBytes() : 0);
+        showTotalBytes = total;
+        showBuffer.start(total);
+        showBuffered.set(0);
+        updateShowTelemetry(0, 0, 0);
+        try {
+            boolean sameMonitor = s.operatorScreen == s.showScreen;
+            showWindow.showOn(s.showScreen, s.showAlwaysOnTop, s.showHideCursor, sameMonitor, false);
+            int volume = (int) Math.round(showVolume.get());
+            showFade.set(0);
+            showBuffering = false;
+            if (frameMode) {
+                liveFrames.clear();
+                showFramesAtStart = liveFrames.frameCount();
+                showPlayStarted = true;
+            }
+            session.setVolume(volume);
+            session.setMute(showMuted.get());
+            if (!session.resume()) {
+                handleShowFailure("Não foi possível retomar o vídeo armado na tela do show.");
+                return;
+            }
+            Diag.log("play", "Show " + (showVideo.get() == null ? "?" : showVideo.get().id)
+                    + ": player armado despausado (volume " + volume + "%" + (showMuted.get() ? ", mudo" : "")
+                    + ", " + (System.nanoTime() - showRequestedAt) / 1_000_000 + " ms após o clique)");
+            mediaTo(showMedia.get(), MediaState.OPENING, "player armado — vídeo já carregado");
+            showCircuitOpen = false;
+            armShowWatchdog(gen, showAttempt, session);
+            armQualityWatch(gen, showAttempt, session);
+            armShowContentWatch(gen, showAttempt, session);
+            prefetchNextItem(playlist.currentIndex());
+        } catch (RuntimeException e) {
+            failShow("Falha ao retomar o vídeo na tela do show: " + e.getMessage());
         }
     }
 
@@ -1482,6 +2158,8 @@ public final class PlaybackService {
         mediaEnd(previewMedia.get(), "outro vídeo pedido na prévia");
         previewMedia.set(openMediaSession("prévia", video));
         resetPreviewSession();
+        // A prévia vai baixar e tocar: o player armado do show (se havia) sai de cena.
+        disarmCue("prévia aberta");
         resolveAndPlayPreview(video, gen, 0);
     }
 
@@ -2860,50 +3538,13 @@ public final class PlaybackService {
     }
 
     /**
-     * Pré-carga de um item da Fila no cache local: {@code ~cachePrefetchSeconds}
-     * de vídeo (padrão 10 s), ou o vídeo inteiro quando o item está fixado ou
-     * o modo culto está ligado. Sem prazo para o vídeo inteiro (só para se o
-     * item sair da Fila ou o app fechar); com prazo para a pré-carga parcial.
-     */
-    private br.com.palco.cache.MediaCache.PrefetchResult cachePrefetch(Video video, ResolvedStream stream, long timeoutMs) {
-        AppSettings s = settings.get();
-        boolean full = cultoMode || video.pinned || cache.pinned(video.id);
-        long seconds = Math.max(1, s.cachePrefetchSeconds);
-        return cache.prefetch(stream.cacheKey(), video.title, stream, video.durationSeconds, seconds, full,
-                br.com.palco.cache.MediaCache.PRIORITY_NORMAL, full ? 0 : timeoutMs,
-                () -> !playlist.contains(video.id));
-    }
-
-    /**
-     * Pré-carga do próximo item da fila: resolve o link e baixa os primeiros
-     * megabytes em segundo plano enquanto o vídeo atual toca. Quando o próximo
-     * começar, o relay adota esses bytes como começo do cache e o vídeo abre
-     * quase na hora.
+     * O vídeo atual mudou: o próximo item da Fila passa a ser o mais urgente
+     * do preparo (link + janela de partida em segundo plano enquanto o atual
+     * toca). Quando ele começar, o relay adota esses bytes como começo do
+     * cache e o vídeo abre quase na hora.
      */
     private void prefetchNextItem(int index) {
-        if (index < 0 || index + 1 >= playlist.items().size()) {
-            return;
-        }
-        Video next = playlist.items().get(index + 1);
-        if (next == null || next.isLocalFile()) {
-            return;
-        }
-        int quality = initialQualityHeight();
-        executor.submit(() -> {
-            try {
-                ResolvedStream nextStream = resolveFor(next, quality, false, () -> false, 0);
-                if (nextStream == null || nextStream.local() || nextStream.cacheKey() == null) {
-                    return;
-                }
-                // O próximo item é o mais urgente da Fila: prioridade normal, mas
-                // entra na frente dos outros porque o worker é um só.
-                br.com.palco.cache.MediaCache.PrefetchResult r = cachePrefetch(next, nextStream, 20_000);
-                Diag.log("play", "Próximo item " + next.id + ": pré-carga " + (r.complete() ? "completa" : "iniciada")
-                        + " no cache local (" + profileLabel(nextStream, null) + ")");
-            } catch (RuntimeException e) {
-                Diag.log("play", "Próximo item " + next.id + ": pré-carga não iniciou (" + messageOf(e) + ")");
-            }
-        });
+        refreshQueuePrep();
     }
 
     private void logPreviewStarted() {
@@ -3105,6 +3746,9 @@ public final class PlaybackService {
         if (previewImageView != null) {
             previewImageView.setImage(null);
         }
+        // Prévia calada: o player do show já pode ser armado de novo com o
+        // vídeo mais provável (o do cartão sob o mouse ou o próximo da Fila).
+        scheduleCueForCandidate();
     }
 
     public void setPreviewVolume(int volume) {
@@ -3334,6 +3978,16 @@ public final class PlaybackService {
             });
             return;
         }
+        // Player armado: o vídeo pedido já está carregado e pausado no primeiro
+        // quadro, no mesmo formato e modo de quadro. Vira o show na hora — sem
+        // resolver o link, sem abrir relay, sem recarregar o player.
+        CuedShow cued = takeCueForShow(video, wanted);
+        if (cued != null) {
+            promoteCue(video, cued);
+            beginCuedShowPlayback(gen);
+            return;
+        }
+        disarmCue("outro vídeo no show");
         openShowMediaSession(video);
         Diag.log("play", "Show " + video.id + ": qualidade inicial " + showQualityHeight
                 + "p (máximo da Administração " + settings.get().maxHeight + "p; " + networkSummary() + ")");
@@ -4268,6 +4922,7 @@ public final class PlaybackService {
 
     private void stopShowNow() {
         stopFadeRunning = false;
+        disarmCue("show encerrado");
         Video stopped = showVideo.get();
         Diag.log("play", "Show encerrado" + (stopped == null ? "" : " (" + stopped.id + ")"));
         mediaEnd(showMedia.get(), "show encerrado pelo operador");
@@ -4305,6 +4960,8 @@ public final class PlaybackService {
         showQualityHeightProperty.set(0);
         qualityPrepGen++;
         clearShowImages();
+        // Show encerrado: o player já pode ser armado com o próximo mais provável.
+        armCueForCandidate();
     }
 
     public void showSeek(long millis) {
@@ -4584,6 +5241,15 @@ public final class PlaybackService {
     }
 
     public void shutdown() {
+        prepClosed = true;
+        prepQueue.clear();
+        synchronized (prepLock) {
+            prepLock.notifyAll();
+            if (prepWorker != null) {
+                prepWorker.interrupt();
+            }
+        }
+        disarmCue("app fechando");
         queuePrefetchExecutor.shutdownNow();
         persistVolumesNow();
         previewGen.incrementAndGet();
@@ -4595,6 +5261,8 @@ public final class PlaybackService {
         addRelease(releases, previewSession);
         addRelease(releases, showSession);
         addRelease(releases, mirrorSession);
+        addRelease(releases, cueSession);
+        cueSession = null;
         previewSession = null;
         showSession = null;
         mirrorSession = null;
