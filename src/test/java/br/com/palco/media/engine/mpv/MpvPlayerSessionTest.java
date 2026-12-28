@@ -240,7 +240,7 @@ class MpvPlayerSessionTest {
     @Test
     void fimSemDispositivoDeAudioNaoViraErro() throws Exception {
         assumeReady();
-        // Saída de áudio "auto" (como em produção): numa máquina sem placa de som
+        // Sem -Dpalco.mpv.ao (como em produção): numa máquina sem placa de som
         // (sandbox/CI) o mpv cai na saída nula e o arquivo termina normalmente —
         // o fim não pode chegar como erro (senão o Palco repetiria o vídeo).
         String previous = System.getProperty("palco.mpv.ao");
@@ -254,6 +254,61 @@ class MpvPlayerSessionTest {
             assertTrue(rec.finished.await(10, TimeUnit.SECONDS), "fim da mídia não avisado");
             assertTrue(waitUntil(() -> frames.frameCount() > 0, 3_000), "sem quadros");
             assertEquals(0, rec.errorCount.get(), "o fim natural não pode ser tratado como erro");
+        } finally {
+            System.setProperty("palco.mpv.ao", previous == null ? "null" : previous);
+        }
+    }
+
+    @Test
+    void sessaoDeProducaoAbreUmaSaidaDeAudioDeVerdade() throws Exception {
+        assumeReady();
+        // Regressão do "vídeo toca sem som": com -Dpalco.mpv.ao=auto (o valor
+        // antigo de produção) o mpv respondia "Audio output auto not found!" e
+        // caía calado na saída nula. Em produção a opção ao não é imposta: vale
+        // a escolha automática do mpv (wasapi no Windows, pulse/alsa no Linux).
+        String previous = System.getProperty("palco.mpv.ao");
+        System.clearProperty("palco.mpv.ao");
+        try {
+            LiveFrames frames = new LiveFrames();
+            Recorder rec = new Recorder();
+            MpvPlayerSession s = open(frames, false, rec);
+            assertTrue(s.play(PlaybackSource.local(v8), 80));
+            assertTrue(rec.playing.await(5, TimeUnit.SECONDS), "não começou a tocar");
+            assertTrue(waitUntil(() -> !s.propertyString("current-ao").isBlank(), 5_000),
+                    "nenhuma saída de áudio aberta");
+            String ao = s.propertyString("current-ao").toLowerCase(java.util.Locale.ROOT);
+            assertFalse(ao.equals("auto"), "driver inexistente escolhido: " + ao);
+            assertFalse(s.propertyString("ao").toLowerCase(java.util.Locale.ROOT).contains("auto"),
+                    "a opção ao não pode conter 'auto': '" + s.propertyString("ao") + "'");
+            assertTrue(waitUntil(() -> "aac".equalsIgnoreCase(s.propertyString("audio-codec-name")), 5_000),
+                    "faixa de áudio não carregou: '" + s.propertyString("audio-codec-name") + "'");
+            assertTrue(waitUntil(() -> s.mpvVolume() > 70, 3_000), "volume não chegou ao player: " + s.mpvVolume());
+            assertEquals(0, rec.errorCount.get());
+        } finally {
+            System.setProperty("palco.mpv.ao", previous == null ? "null" : previous);
+        }
+    }
+
+    @Test
+    void valorAutoEmPalcoMpvAoEhIgnorado() throws Exception {
+        assumeReady();
+        // Um -Dpalco.mpv.ao=auto vindo de fora (atalho antigo, script) não pode
+        // deixar o vídeo mudo: o valor é descartado e o mpv escolhe sozinho.
+        String previous = System.getProperty("palco.mpv.ao");
+        System.setProperty("palco.mpv.ao", "auto");
+        try {
+            LiveFrames frames = new LiveFrames();
+            Recorder rec = new Recorder();
+            MpvPlayerSession s = open(frames, false, rec);
+            assertTrue(s.play(PlaybackSource.local(v8), 80));
+            assertTrue(rec.playing.await(5, TimeUnit.SECONDS), "não começou a tocar");
+            assertTrue(waitUntil(() -> !s.propertyString("current-ao").isBlank(), 5_000),
+                    "nenhuma saída de áudio aberta");
+            assertFalse("auto".equalsIgnoreCase(s.propertyString("current-ao")),
+                    "driver inexistente escolhido: " + s.propertyString("current-ao"));
+            assertFalse(s.propertyString("ao").toLowerCase(java.util.Locale.ROOT).contains("auto"),
+                    "a opção ao não pode conter 'auto': '" + s.propertyString("ao") + "'");
+            assertEquals(0, rec.errorCount.get());
         } finally {
             System.setProperty("palco.mpv.ao", previous == null ? "null" : previous);
         }
@@ -296,6 +351,8 @@ class MpvPlayerSessionTest {
         Thread.sleep(200);
         // Sessão sem áudio (espelho do show): o volume nunca é escrito no mpv.
         assertEquals(100.0, s.mpvVolume(), 1.0, "o volume não deveria ser mexido numa sessão muda");
+        assertTrue(waitUntil(() -> "null".equalsIgnoreCase(s.propertyString("current-ao")), 3_000),
+                "sessão muda deveria usar a saída nula: '" + s.propertyString("current-ao") + "'");
         assertEquals(0, rec.errorCount.get());
     }
 

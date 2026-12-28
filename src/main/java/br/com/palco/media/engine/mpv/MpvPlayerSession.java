@@ -177,6 +177,8 @@ public final class MpvPlayerSession implements PlaybackEngine {
     private volatile long timeMillis;
     private volatile boolean paused;
     private volatile boolean fileLoaded;
+    /** A saída de áudio desta mídia já foi registrada no log (só a thread de eventos mexe). */
+    private volatile boolean audioOutputLogged;
     /** Ponto (ms) para salto exato logo após o arquivo carregar; -1 quando não há. */
     private volatile long pendingSeekMillis = -1;
     /** Tamanho atual do quadro (dwidth x dheight); 0 = consultar. */
@@ -226,9 +228,22 @@ public final class MpvPlayerSession implements PlaybackEngine {
             option("force-window", "no");
             option("vo", "libmpv");
             option("hwdec", "no");
-            // Saída de áudio: "auto" em produção; "null" na sessão muda (espelho
-            // do show) e em testes sem placa de som (-Dpalco.mpv.ao=null).
-            option("ao", silent ? "null" : System.getProperty("palco.mpv.ao", "auto"));
+            // Saída de áudio: em produção vale a escolha automática do próprio
+            // mpv (o padrão de --ao é uma lista vazia — ele tenta os drivers do
+            // sistema: wasapi no Windows, pulse/alsa no Linux…). "null" na
+            // sessão muda (espelho do show) e nos testes sem placa de som
+            // (-Dpalco.mpv.ao=null). "auto" NÃO é um driver do mpv: com
+            // --ao=auto o mpv respondia "Audio output auto not found!" e caía
+            // calado na saída nula (vídeo tocando sem som); por isso um valor
+            // "auto" vindo de fora é ignorado.
+            if (silent) {
+                option("ao", "null");
+            } else {
+                String ao = System.getProperty("palco.mpv.ao", "").trim();
+                if (!ao.isEmpty() && !"auto".equalsIgnoreCase(ao)) {
+                    option("ao", ao);
+                }
+            }
             // Sem dispositivo de som (máquina sem placa, saída ocupada): em vez de
             // falhar a abertura do áudio, usa a saída nula e o vídeo toca sem som
             // — o mesmo comportamento do VLC. Sem isso o fim do arquivo chega
@@ -341,6 +356,7 @@ public final class MpvPlayerSession implements PlaybackEngine {
         stopRequested = false;
         paused = false;
         fileLoaded = false;
+        audioOutputLogged = false;
         pendingSeekMillis = startMillis > 0 && startBySeek ? startMillis : -1;
         try {
             // Ponto inicial: o mpv salta ao abrir o arquivo (hr-seek=yes), sem
@@ -779,6 +795,7 @@ public final class MpvPlayerSession implements PlaybackEngine {
                 frameWidth = 0;
                 frameHeight = 0;
                 queryFrameSize();
+                logAudioOutput();
                 long seek = pendingSeekMillis;
                 if (seek >= 0) {
                     pendingSeekMillis = -1;
@@ -820,6 +837,11 @@ public final class MpvPlayerSession implements PlaybackEngine {
             case "time-pos" -> {
                 if (prop.format != FORMAT_DOUBLE) {
                     return;
+                }
+                if (!audioOutputLogged) {
+                    // O mpv pode abrir a saída de áudio alguns quadros depois do
+                    // FILE_LOADED; aqui ela já existe e o log fica completo.
+                    logAudioOutput();
                 }
                 long ms = Math.max(0, (long) Math.round(prop.data.getDouble(0) * 1000.0));
                 timeMillis = ms;
@@ -864,6 +886,34 @@ public final class MpvPlayerSession implements PlaybackEngine {
             }
             default -> {
             }
+        }
+    }
+
+    /**
+     * Registra a saída de áudio que o mpv abriu de fato (wasapi, pulse, null…)
+     * e o codec da faixa — é o que permite ver no log se o som saiu pelo alto-
+     * falante ou se caiu na saída nula (sem dispositivo de som).
+     */
+    private void logAudioOutput() {
+        if (audioOutputLogged) {
+            return;
+        }
+        String ao = propertyString("current-ao").trim();
+        if (ao.isEmpty()) {
+            return;
+        }
+        audioOutputLogged = true;
+        if (silent) {
+            Diag.log("mpv", "[" + name + "] saída de áudio: null (sessão muda)");
+            return;
+        }
+        String codec = propertyString("audio-codec-name").trim();
+        String saida = ao + (codec.isEmpty() ? "" : " (" + codec + ")");
+        if ("null".equalsIgnoreCase(ao)) {
+            Diag.log("mpv", "[" + name + "] saída de áudio: " + saida
+                    + " — nenhum dispositivo de som disponível; o vídeo toca sem som");
+        } else {
+            Diag.log("mpv", "[" + name + "] saída de áudio: " + saida);
         }
     }
 
