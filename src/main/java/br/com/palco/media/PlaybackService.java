@@ -156,6 +156,18 @@ public final class PlaybackService {
     private final ExecutorService queuePrefetchExecutor = Executors.newSingleThreadExecutor(
             r -> Thread.ofVirtual().name("palco-fila-prefetch").unstarted(r));
 
+    /** Quantos resultados de uma busca são preparados de antemão (link + primeiros segundos no cache local). */
+    static final int SEARCH_PREPARE_COUNT = 3;
+    /** Teto de tempo da pré-carga de um resultado da busca (quem está tocando não espera por ela). */
+    private static final long SEARCH_PREPARE_TIMEOUT_MS = 20_000;
+    /** Resultados da busca atual que devem ser preparados (o pedido mais novo vale). */
+    private final java.util.concurrent.atomic.AtomicReference<List<Video>> searchPrepareWanted =
+            new java.util.concurrent.atomic.AtomicReference<>(List.of());
+    /** Vídeos já preparados pela busca (não repete o trabalho enquanto a busca é a mesma). */
+    private final java.util.Set<String> searchPrepared = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.atomic.AtomicBoolean searchPrepareRunning =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     private final AtomicLong previewGen = new AtomicLong();
     private final AtomicLong showGen = new AtomicLong();
 
@@ -615,6 +627,97 @@ public final class PlaybackService {
                     + " (" + (r.bytes() / (1024 * 1024)) + " MB no cache local, " + profileLabel(stream, null) + ")");
         } catch (RuntimeException e) {
             Diag.log("play", "Fila: pré-carga de " + video.id + " não iniciou (" + messageOf(e) + ")");
+        }
+    }
+
+    /**
+     * Prepara os primeiros resultados de uma busca: resolve o link e guarda os
+     * primeiros segundos no cache local, em segundo plano. A busca não tem a
+     * pré-carga da Fila — sem isto, o primeiro clique num resultado paga a
+     * resolução inteira (yt-dlp + primeiros bytes) antes de o player abrir.
+     * Vale para a prévia e para o "Tocar no show"; se o operador clicar em
+     * outro resultado, o pedido dele vale e este trabalho é só descartado.
+     */
+    public void prepareSearchVideos(List<Video> results) {
+        List<Video> top = new ArrayList<>();
+        if (results != null) {
+            for (Video video : results) {
+                if (video == null || video.id == null || video.id.isBlank() || video.isLocalFile()) {
+                    continue;
+                }
+                if (downloadStore.find(video.id).isPresent()) {
+                    continue; // já está no disco: abre do arquivo
+                }
+                top.add(video);
+                if (top.size() >= SEARCH_PREPARE_COUNT) {
+                    break;
+                }
+            }
+        }
+        List<String> ids = new ArrayList<>();
+        for (Video video : top) {
+            ids.add(video.id);
+        }
+        searchPrepared.retainAll(ids);
+        searchPrepareWanted.set(List.copyOf(top));
+        startSearchPrepare();
+    }
+
+    private void startSearchPrepare() {
+        if (!searchPrepareRunning.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Thread.ofVirtual().name("palco-busca-prepare").start(this::runSearchPrepare);
+        } catch (RuntimeException e) {
+            searchPrepareRunning.set(false);
+        }
+    }
+
+    /** Um resultado por vez, na ordem da busca; para quando não há mais nada novo. */
+    private void runSearchPrepare() {
+        try {
+            while (true) {
+                Video next = null;
+                for (Video video : searchPrepareWanted.get()) {
+                    if (!searchPrepared.contains(video.id)) {
+                        next = video;
+                        break;
+                    }
+                }
+                if (next == null) {
+                    return;
+                }
+                searchPrepared.add(next.id);
+                prepareSearchVideoNow(next);
+            }
+        } finally {
+            searchPrepareRunning.set(false);
+            // Chegou outra busca enquanto este worker terminava? Começa de novo.
+            for (Video video : searchPrepareWanted.get()) {
+                if (!searchPrepared.contains(video.id)) {
+                    startSearchPrepare();
+                    break;
+                }
+            }
+        }
+    }
+
+    private void prepareSearchVideoNow(Video video) {
+        try {
+            ResolvedStream stream = resolveFor(video, initialQualityHeight(), false, () -> false, 0);
+            if (stream == null || stream.local() || stream.cacheKey() == null) {
+                return;
+            }
+            AppSettings s = settings.get();
+            long seconds = Math.max(1, s.cachePrefetchSeconds);
+            br.com.palco.cache.MediaCache.PrefetchResult r = cache.prefetch(stream.cacheKey(), video.title, stream,
+                    video.durationSeconds, seconds, false, br.com.palco.cache.MediaCache.PRIORITY_NORMAL,
+                    SEARCH_PREPARE_TIMEOUT_MS, () -> false);
+            Diag.log("play", "Busca: pré-carga de " + video.id + (r.complete() ? " completa" : r.bytes() > 0 ? " pronta" : " não iniciou")
+                    + " (" + (r.bytes() / (1024 * 1024)) + " MB no cache local, " + profileLabel(stream, null) + ")");
+        } catch (RuntimeException e) {
+            Diag.log("play", "Busca: pré-carga de " + video.id + " não iniciou (" + messageOf(e) + ")");
         }
     }
 
@@ -1348,7 +1451,9 @@ public final class PlaybackService {
         if (previewImageView != null) {
             previewImageView.setImage(null);
         }
-        previewStatus.set("Preparando vídeo...");
+        // O texto do modal diz em que fase o início está: a maior parte da
+        // espera é a resolução do link pelo yt-dlp, antes dos primeiros bytes.
+        previewStatus.set("Buscando o link do vídeo...");
         Diag.log("play", "Prévia: " + video.id + " — " + video.displayTitle());
         Diag.log("play", "Prévia " + video.id + ": qualidade inicial " + previewQualityHeight
                 + "p (máximo da Administração " + settings.get().maxHeight + "p; " + networkSummary() + ")");
@@ -1427,6 +1532,11 @@ public final class PlaybackService {
             if (gen != previewGen.get()) {
                 return;
             }
+            Platform.runLater(() -> {
+                if (gen == previewGen.get() && previewLoading.get()) {
+                    previewStatus.set(stream.local() ? "Abrindo o player..." : "Baixando os primeiros segundos...");
+                }
+            });
             // Online: quem baixa é o app (relay local). Espera só os primeiros
             // bytes — o suficiente para o VLC começar — e segue baixando o resto
             // enquanto o vídeo toca.
@@ -1545,6 +1655,7 @@ public final class PlaybackService {
         previewAttempt = attempt;
         previewFramesAtStart = previewFrames.frameCount();
         stopPreviewDeadline();
+        previewStatus.set("Abrindo o player...");
         previewStreamLocal = stream.local();
         previewMediaToken++;
         closeRelay(previewRelay);

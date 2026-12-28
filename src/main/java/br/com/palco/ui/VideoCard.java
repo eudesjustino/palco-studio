@@ -18,6 +18,8 @@ import javafx.scene.layout.VBox;
 import javafx.scene.shape.Rectangle;
 import javafx.util.Duration;
 
+import java.util.List;
+
 /**
  * Linha de resultado da busca no estilo da lista do YouTube: miniatura à
  * esquerda, título, canal, visualizações e ações (prévia, show, fila, copiar
@@ -172,8 +174,10 @@ public final class VideoCard extends HBox {
         refreshState();
         ctx.thumbnails.load(video, this::setThumbnail);
 
-        // Ao passar o mouse, já prepara o link do vídeo para abrir quase instantâneo.
-        prefetchDelay.setOnFinished(event -> ctx.sourceBroker.prefetch(video));
+        // Passar o mouse sobre um resultado já prepara o que ele precisa para
+        // abrir em menos de 1 s: o link (yt-dlp) e os primeiros segundos no
+        // cache local. Vale para qualquer resultado, não só os 3 primeiros.
+        prefetchDelay.setOnFinished(event -> ctx.playback.prepareSearchVideos(List.of(video)));
         setOnMouseEntered(event -> prefetchDelay.playFromStart());
         setOnMouseExited(event -> prefetchDelay.stop());
     }

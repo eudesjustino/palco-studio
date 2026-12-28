@@ -375,11 +375,11 @@ public final class SearchView extends VBox {
         updateSummary();
 
         ctx.thumbnails.prefetch(fresh);
-        // Deixa os primeiros vídeos prontos para abrir quase instantaneamente.
-        int prefetchCount = firstPage ? Math.min(3, fresh.size()) : Math.min(1, fresh.size());
-        for (int i = 0; i < prefetchCount; i++) {
-            ctx.sourceBroker.prefetch(fresh.get(i));
-        }
+        // Deixa os primeiros vídeos prontos para abrir quase instantaneamente:
+        // resolve o link e guarda os primeiros segundos no cache local (a busca
+        // não tem a pré-carga da Fila). Na primeira página valem os 3 primeiros;
+        // nas seguintes, só o primeiro.
+        ctx.playback.prepareSearchVideos(firstPage ? fresh : fresh.subList(0, Math.min(1, fresh.size())));
 
         // Já deixa a próxima página sendo buscada em segundo plano.
         prefetchNext();

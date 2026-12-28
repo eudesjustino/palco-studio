@@ -74,6 +74,15 @@ public final class YtDlpStreamResolver implements StreamResolver {
     static final String HDR_TAG = "PALCOHDR";
     static final String FMTS_TAG = "PALCOFMTS";
 
+    /**
+     * Caminho rápido da resolução: pede ao yt-dlp para não baixar a página do
+     * vídeo nem as configurações do player — só a resposta da API do player,
+     * que já traz as URLs. Medido com o yt-dlp real (2026.12.12) para o mesmo
+     * formato (137+140, 1080p): ~1,8 s contra ~3,2–3,9 s do caminho completo.
+     * Se esse caminho falhar, o resolvedor repete do jeito completo.
+     */
+    static final String FAST_PLAYER_SKIP = "youtube:player_skip=webpage,configs";
+
     private static final ObjectMapper JSON = new ObjectMapper();
     /** Cabeçalhos que não são repetidos (o relay manda os seus: Range, Accept-Encoding; o resto é proibido pelo HttpClient). */
     private static final Set<String> SKIP_HEADERS = Set.of("host", "content-length", "connection", "upgrade",
@@ -525,34 +534,80 @@ public final class YtDlpStreamResolver implements StreamResolver {
      */
     private FormatResult runFormat(Video video, String format, BooleanSupplier cancelled, AccessPlan plan) {
         List<String> args = formatArgs(format, plan);
+        // Caminho rápido: só quando o plano não pede um cliente específico do
+        // YouTube (o cliente pedido pelo plano de acesso já vem com os seus
+        // próprios argumentos). Falhou? Repete do jeito completo, como sempre.
+        if (plan == null || !plan.customClient()) {
+            List<String> fast = new ArrayList<>(args);
+            fast.add("--extractor-args");
+            fast.add(FAST_PLAYER_SKIP);
+            Attempt attempt = attemptFormat(video, fast, cancelled);
+            if (attempt.formats() != null) {
+                return attempt.formats();
+            }
+            if (attempt.timedOut()) {
+                throw new StreamResolutionException(TIMEOUT_MESSAGE);
+            }
+            if (attempt.botCheck()) {
+                // Recusa do YouTube: o caminho completo daria a mesma resposta.
+                throw new StreamResolutionException(attempt.error());
+            }
+            Diag.log("ytdlp", "Vídeo " + video.id + ": o caminho rápido (sem a página do vídeo) não devolveu formatos"
+                    + (attempt.error() == null ? "" : " (" + attempt.error() + ")") + "; repetindo a resolução completa");
+        }
+        Attempt full = attemptFormat(video, args, cancelled);
+        if (full.timedOut()) {
+            throw new StreamResolutionException(TIMEOUT_MESSAGE);
+        }
+        if (full.formats() == null) {
+            throw new StreamResolutionException(full.error() == null
+                    ? "Não foi possível obter um link de vídeo para “" + video.title + "”." : full.error());
+        }
+        return full.formats();
+    }
+
+    private static final String TIMEOUT_MESSAGE = "O YouTube demorou demais para liberar o vídeo. Tente novamente.";
+
+    /** Resultado de uma tentativa de resolução: os formatos, ou o motivo da falha. */
+    private record Attempt(FormatResult formats, String error, boolean timedOut, boolean botCheck) {
+        static final Attempt TIMEOUT = new Attempt(null, null, true, false);
+        static final Attempt EMPTY = new Attempt(null, null, false, false);
+    }
+
+    /**
+     * Uma chamada ao yt-dlp com os argumentos dados. Se o YouTube pedir
+     * verificação anti-bot ("confirme que você não é um robô"), reexporta os
+     * cookies do navegador (arquivo automático) e repete uma vez.
+     */
+    private Attempt attemptFormat(Video video, List<String> args, BooleanSupplier cancelled) {
         List<String> auth = new ArrayList<>(ytDlp.authOptions());
         ProcessResult result = runResolve(args, auth, video.watchUrl(), cancelled);
         if (result.timedOut()) {
-            throw new StreamResolutionException("O YouTube demorou demais para liberar o vídeo. Tente novamente.");
+            return Attempt.TIMEOUT;
         }
         if (!result.ok()) {
             String raw = result.stderr().isBlank() ? result.stdout() : result.stderr();
-            // O YouTube às vezes exige verificação ("confirme que você não é um robô").
-            // Nesse caso reexporta os cookies do navegador (arquivo automático) e repete uma vez.
-            if (YtDlp.isBotCheck(raw)) {
+            boolean bot = YtDlp.isBotCheck(raw);
+            if (bot) {
                 List<String> refreshed = ytDlp.refreshCookieOptions();
                 if (!refreshed.isEmpty() && !refreshed.equals(auth)) {
                     result = runResolve(args, refreshed, video.watchUrl(), cancelled);
                     if (result.timedOut()) {
-                        throw new StreamResolutionException("O YouTube demorou demais para liberar o vídeo. Tente novamente.");
+                        return Attempt.TIMEOUT;
                     }
                     if (!result.ok()) {
                         raw = result.stderr().isBlank() ? result.stdout() : result.stderr();
-                        throw new StreamResolutionException(YtDlp.friendlyError(raw));
+                        return new Attempt(null, YtDlp.friendlyError(raw), false, bot);
                     }
                 } else {
-                    throw new StreamResolutionException(YtDlp.friendlyError(raw));
+                    return new Attempt(null, YtDlp.friendlyError(raw), false, bot);
                 }
             } else {
-                throw new StreamResolutionException(YtDlp.friendlyError(raw));
+                return new Attempt(null, YtDlp.friendlyError(raw), false, false);
             }
         }
-        return parseFormatOutput(result.stdout());
+        FormatResult formats = parseFormatOutput(result.stdout());
+        return formats.urls().isEmpty() ? Attempt.EMPTY : new Attempt(formats, null, false, false);
     }
 
     private ProcessResult runResolve(List<String> baseArgs, List<String> auth, String url, BooleanSupplier cancelled) {
