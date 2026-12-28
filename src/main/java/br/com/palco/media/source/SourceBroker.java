@@ -66,6 +66,8 @@ public final class SourceBroker implements StreamResolver {
     private final IntSupplier defaultHeight;
     private final ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
     private final Map<String, Integer> wins = new ConcurrentHashMap<>();
+    /** Plano que resolveu o link por vídeo (para a recusa marcar o plano certo). */
+    private final Map<String, AccessPlan> winPlans = new ConcurrentHashMap<>();
 
     public SourceBroker(StreamResolver delegate, SourceHealthStore health) {
         this(delegate, health, DEFAULT_HEDGE_DELAY_MS, () -> 1080);
@@ -287,7 +289,7 @@ public final class SourceBroker implements StreamResolver {
                     }
                     // o índice é o da escada já com o plano grudado: é o passo que o show/prévia assume
                     int idx = indexOf(done.plan);
-                    rememberWin(video, idx);
+                    rememberWin(video, done.plan, idx);
                     boolean first = order.get(0).equals(done.plan);
                     Diag.log("source", "Vídeo " + video.id + ": link resolvido pelo plano " + labelOf(done.plan)
                             + " em " + ms + " ms" + (first ? "" : " (em paralelo: " + labelOf(order.get(0))
@@ -326,7 +328,7 @@ public final class SourceBroker implements StreamResolver {
         try {
             ResolvedStream s = callDelegate(video, maxHeight, compatible, cancel, plan);
             int idx = indexOf(plan);
-            rememberWin(video, idx);
+            rememberWin(video, plan, idx);
             health.recordSuccess(slugOf(plan));
             // sem grudar: quem gruda é a reprodução (noteWorked). Um plano da escada
             // pode resolver o link e ainda ser recusado pelo servidor de vídeo.
@@ -367,14 +369,23 @@ public final class SourceBroker implements StreamResolver {
         running.clear(); // as tentativas perdedoras veem "won" e param no próximo passo do yt-dlp
     }
 
-    private void rememberWin(Video video, int index) {
+    private void rememberWin(Video video, AccessPlan plan, int index) {
         if (video == null || video.id == null) {
             return;
         }
         if (wins.size() > MAX_WINS) {
             wins.clear();
+            winPlans.clear();
         }
         wins.put(video.id, Math.max(0, index));
+        if (plan != null) {
+            winPlans.put(video.id, plan);
+        }
+    }
+
+    /** Plano que resolveu o link deste vídeo pela última vez ({@code null} se não houver registro). */
+    public AccessPlan lastWonPlan(String videoId) {
+        return videoId == null ? null : winPlans.get(videoId);
     }
 
     /** O texto indica que o servidor de vídeo recusou o link (HTTP 403/410) ou que o YouTube pediu verificação? */

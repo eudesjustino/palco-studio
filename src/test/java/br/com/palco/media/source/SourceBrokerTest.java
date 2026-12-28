@@ -22,6 +22,7 @@ import java.util.function.BooleanSupplier;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -501,5 +502,38 @@ class SourceBrokerTest {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    // ------------------------------------------------------------------ plano que resolveu x plano recusado
+
+    @Test
+    void recusaDoLinkMarcaOPlanoQueRealmenteResolveu() {
+        FakeResolver fake = new FakeResolver();
+        SourceBroker b = new SourceBroker(fake, health(), 5_000);
+        String cli = SourceBroker.slugOf(AccessPlan.client("default,-tv_samsung"));
+        // passo 0: o padrão resolve (veio do cache) e o servidor de vídeo recusa o link
+        ResolvedStream s0 = b.resolve(video("vidREFCLI01"));
+        assertTrue(s0.mediaUrl().endsWith("/standard"));
+        assertEquals(AccessPlan.STANDARD, b.lastWonPlan("vidREFCLI01"));
+        b.noteRefused(b.lastWonPlan("vidREFCLI01"));
+        assertTrue(b.health().blocked("standard"));
+        // passo 1: o cookies resolve o link e fica grudado — mas o servidor recusa o link dele
+        ResolvedStream s1 = b.resolve(video("vidREFCLI01"));
+        assertTrue(s1.mediaUrl().endsWith("/cookies"), s1.mediaUrl());
+        assertEquals("cookies", b.health().sticky());
+        assertEquals(AccessPlan.cookies(), b.lastWonPlan("vidREFCLI01"));
+        assertEquals(0, b.ladder().indexOf(AccessPlan.cookies()), "o grudo pôs o cookies no passo 0 da escada");
+        b.noteRefused(b.lastWonPlan("vidREFCLI01")); // marca o cookies, não o passo 1 da escada (que agora é o padrão)
+        assertTrue(b.health().blocked("cookies"));
+        assertEquals("", b.health().sticky(), "a recusa do plano grudado limpa o grudo");
+        assertFalse(b.health().blocked(cli), "o cliente seguinte não foi recusado");
+        // passo 2: agora resolve com outro cliente e o link toca
+        fake.calls.clear();
+        ResolvedStream s2 = b.resolve(video("vidREFCLI01"));
+        assertEquals(cli, SourceBroker.slugOf(b.lastWonPlan("vidREFCLI01")));
+        assertEquals(List.of(cli), fake.calls, "o cookies recusado não é tentado de novo");
+        assertTrue(s2.mediaUrl().endsWith("/" + cli));
+        assertNull(b.lastWonPlan("nunca-resolvido"));
+        assertNull(b.lastWonPlan(null));
     }
 }

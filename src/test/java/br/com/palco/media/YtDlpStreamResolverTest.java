@@ -2,8 +2,11 @@ package br.com.palco.media;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Set;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class YtDlpStreamResolverTest {
@@ -237,5 +240,24 @@ class YtDlpStreamResolverTest {
         // rede boa mas sem os avisos de queda: não desce mesmo com buffer curto
         assertEquals(0, PlaybackService.qualityTarget(3.0, 2.0, 1080, 1080, true,
                 1_000, 60_000, 2, 0, 0, 0, 20_000));
+    }
+
+    @Test
+    void resolucaoDeOutraAlturaDoMesmoVideoEhReaproveitada() {
+        Set<String> keys = Set.of("abc@1080", "abc@720", "abc@480", "outro@1080", "abc@1080@compat", "abc@1080@cookies");
+        // pediu 720: existe a altura exata? o chamador já procura a exata antes; aqui a menor >= pedida
+        assertEquals("abc@720", YtDlpStreamResolver.bestOtherHeight(keys, "abc", 720, ""));
+        // pediu 900: a menor altura que ainda atende é 1080 (não 720)
+        assertEquals("abc@1080", YtDlpStreamResolver.bestOtherHeight(keys, "abc", 900, ""));
+        // pediu 2160 (nada atende): a maior disponível
+        assertEquals("abc@1080", YtDlpStreamResolver.bestOtherHeight(keys, "abc", 2160, ""));
+        // compatível e plano têm sufixo próprio: não mistura perfis nem planos
+        assertEquals("abc@1080@compat", YtDlpStreamResolver.bestOtherHeight(keys, "abc", 1080, "@compat"));
+        assertEquals("abc@1080@cookies", YtDlpStreamResolver.bestOtherHeight(keys, "abc", 1080, "@cookies"));
+        assertNull(YtDlpStreamResolver.bestOtherHeight(keys, "abc", 1080, "@mweb"));
+        assertNull(YtDlpStreamResolver.bestOtherHeight(keys, "xyz", 1080, ""));
+        assertNull(YtDlpStreamResolver.bestOtherHeight(Set.of(), "abc", 1080, ""));
+        // pediu 360 (nada atende): a maior disponível, sem confundir com o sufixo
+        assertEquals("abc@480", YtDlpStreamResolver.bestOtherHeight(Set.of("abc@480", "abc@360@compat"), "abc", 360, ""));
     }
 }

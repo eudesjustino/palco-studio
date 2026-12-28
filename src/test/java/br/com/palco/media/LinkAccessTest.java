@@ -160,6 +160,30 @@ class LinkAccessTest {
         assertTrue(preview.contains("Fila"), preview);
     }
 
+    @Test
+    void recusaChegandoPeloErroDoPlayerTambemEntraNaEscadaDeAcesso() {
+        // 403/410 que chega pelo erro do player (relay já aberto) conta como recusa
+        assertTrue(PlaybackService.refusedFailure("O player reportou erro ao reproduzir o vídeo.",
+                "servidor de vídeo recusou o link (HTTP 403)"));
+        assertTrue(PlaybackService.refusedFailure("O servidor de vídeo recusou o link.", null));
+        // erro genérico de rede/player não é recusa: segue a troca de formato
+        assertFalse(PlaybackService.refusedFailure("O player reportou erro ao reproduzir o vídeo.", null));
+        assertFalse(PlaybackService.refusedFailure("O player reportou erro ao reproduzir o vídeo.",
+                "vídeo: conexão caiu"));
+        assertFalse(PlaybackService.refusedFailure("", ""));
+    }
+
+    @Test
+    void prazoTotalDeInicioValeParaAsRetentativas() {
+        // mesmo pedido (token), show ativo e ainda carregando: o prazo dispara
+        assertTrue(PlaybackService.deadlineApplies(7L, 7L, true, true));
+        // pedido novo (outro token): o prazo antigo não vale
+        assertFalse(PlaybackService.deadlineApplies(7L, 8L, true, true));
+        // já começou a tocar (loading=false) ou show encerrado: não dispara
+        assertFalse(PlaybackService.deadlineApplies(7L, 7L, true, false));
+        assertFalse(PlaybackService.deadlineApplies(7L, 7L, false, true));
+    }
+
     // ------------------------------------------------ ResolvedStream com cabeçalhos
 
     @Test

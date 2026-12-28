@@ -85,6 +85,14 @@ public final class PlaybackService {
      * pegar de imediato um link já recusado (403) sem chegar a abrir o player.
      */
     private static final long RELAY_START_WAIT_MS = 40;
+    /**
+     * Espera pelos primeiros bytes do player armado (cue). O armado roda em
+     * segundo plano e não atrasa nada: na internet de verdade os primeiros
+     * bytes levam 100–400 ms, então 40 ms (a espera do show) fazia o cue quase
+     * nunca armar fora do harness. Aqui vale esperar até 2,5 s — o player fica
+     * carregado e pausado no primeiro quadro, e o clique só despausa.
+     */
+    private static final long CUE_READY_WAIT_MS = 2_500;
     /** Intervalo entre as verificações do vigia de início (prévia e show). */
     private static final long WATCH_POLL_MS = 400;
     /**
@@ -1238,7 +1246,7 @@ public final class PlaybackService {
             // Sem recovery: se o link cair antes do clique, o cue é descartado
             // e o clique resolve de novo pelo caminho normal.
             relay = relay().open(stream, null);
-            boolean ready = relay.awaitReady(RELAY_START_WAIT_MS);
+            boolean ready = relay.awaitReady(CUE_READY_WAIT_MS);
             if (!ready || relay.error() != null) {
                 relay.closeAsync();
                 return;
@@ -2116,6 +2124,7 @@ public final class PlaybackService {
         stopPreviewWatch();
         stopPreviewContentWatch();
         previewRequestedAt = System.nanoTime();
+        prioritizePrep(video);
         previewDeadlineAt = StartDeadline.at(System.currentTimeMillis(), START_TOTAL_DEADLINE_MS).deadlineAt();
         previewDeadlineHit = false;
         previewFreezeReopens = 0;
@@ -2206,7 +2215,7 @@ public final class PlaybackService {
                         return;
                     }
                     if (isLinkRefused(msg) && canRetryOnline(video)) {
-                        notePlanRefused(previewAccess); // último plano da escada também conta contra a saúde
+                        notePlanRefused(video, previewAccess); // último plano da escada também conta contra a saúde
                     }
                     if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
                         // O seletor padrão não encontrou formato: vai direto ao compatível.
@@ -2283,7 +2292,7 @@ public final class PlaybackService {
                             return;
                         }
                         if (refused && canRetryOnline(video)) {
-                            notePlanRefused(previewAccess); // último plano da escada também conta contra a saúde
+                            notePlanRefused(video, previewAccess); // último plano da escada também conta contra a saúde
                         }
                         handlePreviewFailure();
                     });
@@ -2520,7 +2529,7 @@ public final class PlaybackService {
      * o show desiste de todas as tentativas e mostra a falha na tela — não fica
      * tentando formatos/planos indefinidamente.
      */
-    private void armShowDeadline(long gen) {
+    private void armShowDeadline() {
         stopShowDeadline();
         long token = ++showDeadlineToken;
         long left = showDeadlineAt <= 0
@@ -2528,7 +2537,13 @@ public final class PlaybackService {
                 : Math.max(0, showDeadlineAt - System.currentTimeMillis());
         showDeadline = new Timeline(new KeyFrame(Duration.millis(left), e -> {
             stopShowDeadline();
-            if (gen != showGen.get() || token != showDeadlineToken || !showActive.get() || !showLoading.get()) {
+            // O prazo vale para o início inteiro, inclusive as retentativas: cada
+            // troca de formato, de plano de acesso ou de modo de exibição
+            // incrementa showGen, e antes isso desarmava o prazo — a escada
+            // podia somar 6 s por tentativa, cookies renovados e outros clientes
+            // e passar de 50 s. Só "começou a tocar" (showLoading=false) ou um
+            // pedido novo (outro token) encerram a contagem.
+            if (!deadlineApplies(token, showDeadlineToken, showActive.get(), showLoading.get())) {
                 return;
             }
             Video video = showVideo.get();
@@ -3159,17 +3174,17 @@ public final class PlaybackService {
         }
         finishQualityPrep(prep);
         if (isLinkRefused(reason) && canRetryOnline(video) && showAccess + 1 < accessStepCount()) {
-            notePlanRefused(showAccess);
+            notePlanRefused(video, showAccess);
             showAccess++;
             resolver.invalidate(video.id);
             Diag.log("play", "Show " + video.id + ": qualidade " + height + "p recusada (" + reason
-                    + "); tentando de novo com " + planFor(showAccess).label());
+                    + "); tentando de novo com " + nextPlanLabel(showAccess));
             showStatus.set(previousStatus == null ? "" : previousStatus);
             requestShowQualityChange(video, height, why, up, manual);
             return;
         }
         if (isLinkRefused(reason) && canRetryOnline(video)) {
-            notePlanRefused(showAccess); // último plano da escada também conta contra a saúde
+            notePlanRefused(video, showAccess); // último plano da escada também conta contra a saúde
         }
         abortShowQualityChange(video, height, reason, prep, gen, previousStatus);
     }
@@ -3555,7 +3570,7 @@ public final class PlaybackService {
         previewLoggedAttempt = previewAttempt;
         Diag.log("play", "Prévia " + video.id + ": começou a tocar " + (System.nanoTime() - previewRequestedAt) / 1_000_000
                 + " ms após o pedido (tentativa " + previewAttempt + ")");
-        notePlanPlayed(previewAccess);
+        notePlanPlayed(video, previewAccess);
     }
 
     private void logShowStarted() {
@@ -3566,7 +3581,7 @@ public final class PlaybackService {
         showLoggedAttempt = showAttempt;
         Diag.log("play", "Show " + video.id + ": começou a tocar " + (System.nanoTime() - showRequestedAt) / 1_000_000
                 + " ms após o pedido (tentativa " + showAttempt + ")");
-        notePlanPlayed(showAccess);
+        notePlanPlayed(video, showAccess);
     }
 
     /**
@@ -3581,21 +3596,21 @@ public final class PlaybackService {
      * depois outro cliente do YouTube. Mantém o formato e o ponto da prévia.
      */
     private void retryPreviewWithNextAccess(Video video, String why) {
-        notePlanRefused(previewAccess);
+        notePlanRefused(video, previewAccess);
         previewAccess++;
-        AccessPlan plan = planFor(previewAccess);
+        String plan = nextPlanLabel(previewAccess);
         long resumeAt = Math.max(previewStartPos, previewTime.get());
         previewResumeMillis = resumeAt;
         stopPreviewWatch();
         resolver.invalidate(video.id);
         Diag.log("play", "Prévia " + video.id + ": tentativa " + previewAttempt + " falhou — " + why
-                + "; tentando de novo com " + plan.label());
+                + "; tentando de novo com " + plan);
         mediaTo(previewMedia.get(), MediaState.RECOVERING, "tentativa " + previewAttempt + " falhou — " + why
-                + "; tentando de novo com " + plan.label());
+                + "; tentando de novo com " + plan);
         resetPreviewSession();
         previewLoading.set(true);
         previewPlaying.set(false);
-        previewStatus.set("Tentando de novo com " + plan.label() + "...");
+        previewStatus.set("Tentando de novo com " + plan + "...");
         previewTime.set(resumeAt);
         previewLength.set(0);
         previewBuffered.set(0);
@@ -3627,6 +3642,21 @@ public final class PlaybackService {
         Diag.log("play", "Prévia " + video.id + ": tentativa " + previewAttempt + " falhou ("
                 + (local ? "arquivo local" : "online") + ")");
         resolver.invalidate(video.id);
+        // Recusa do servidor de vídeo (HTTP 403/410) que chegou pelo erro do
+        // player, depois da espera pelos primeiros bytes: vale a escada de
+        // acesso, não a troca de formato (o mesmo plano seria recusado igual).
+        RelaySession failedRelay = previewRelay;
+        String relayWhy = failedRelay == null ? null : failedRelay.error();
+        if (!local && relayWhy != null && isLinkRefused(relayWhy) && canRetryOnline(video)) {
+            previewRefused = true;
+            if (previewAccess + 1 < accessStepCount()) {
+                retryPreviewWithNextAccess(video, relayWhy);
+                return;
+            }
+            notePlanRefused(video, previewAccess); // último plano da escada também conta contra a saúde
+            handlePreviewError(refusedPreviewMessage(video));
+            return;
+        }
         // Player novo antes de tentar de novo: se o VLC ficou num estado ruim,
         // o mesmo player continuaria recusando o vídeo. O player novo só é
         // criado depois que este terminar de ser liberado.
@@ -3904,6 +3934,10 @@ public final class PlaybackService {
         showActive.set(true);
         showLoading.set(true);
         showPlaying.set(false);
+        // Clicou em "Tocar no show": este vídeo passa na frente de tudo no preparo
+        // (o clique resolve na hora e compartilha o pedido; o preparo continua
+        // aquecendo a janela de partida para a próxima vez).
+        prioritizePrep(video);
         showStartMillis = Math.max(0, startMillis);
         showTime.set(showStartMillis);
         showLength.set(0);
@@ -3913,7 +3947,7 @@ public final class PlaybackService {
         showStatus.set("Preparando transmissão...");
         // Prazo total do início (clique → primeiro quadro): vale para a escada
         // inteira; vencido, o show desiste e mostra a falha na tela.
-        armShowDeadline(gen);
+        armShowDeadline();
 
         // Abre a tela do show já no clique: enquanto o link é resolvido, o
         // telão entra em fullscreen e o vídeo começa assim que estiver pronto.
@@ -3948,7 +3982,7 @@ public final class PlaybackService {
             // plano de acesso que fez o vídeo tocar).
             adopted.relay().adoptRecovery(showRecovery(video, gen));
             Diag.log("play", "Show " + video.id + ": assumindo o stream da prévia — só a tela muda (qualidade "
-                    + height + "p, plano de acesso " + planFor(showAccess).label() + ", "
+                    + height + "p, plano de acesso " + SourceBroker.labelOf(usedPlan(video, showAccess)) + ", "
                     + adopted.relay().describe() + ")");
             // A sessão de mídia é a mesma da prévia: só a tela muda (handoff).
             MediaSession carried = previewMedia.get();
@@ -4079,7 +4113,7 @@ public final class PlaybackService {
                         return;
                     }
                     if (isLinkRefused(msg) && canRetryOnline(video)) {
-                        notePlanRefused(showAccess); // último plano da escada também conta contra a saúde
+                        notePlanRefused(video, showAccess); // último plano da escada também conta contra a saúde
                     }
                     if (attempt == 0 && isFormatError(e) && canRetryOnline(video)) {
                         handleShowFailure(msg, MAX_ONLINE_ATTEMPTS - 1, false);
@@ -4140,7 +4174,7 @@ public final class PlaybackService {
                             return;
                         }
                         if (refused && canRetryOnline(video)) {
-                            notePlanRefused(showAccess); // último plano da escada também conta contra a saúde
+                            notePlanRefused(video, showAccess); // último plano da escada também conta contra a saúde
                         }
                         handleShowFailure("O servidor de vídeo recusou o link.");
                     });
@@ -4171,9 +4205,9 @@ public final class PlaybackService {
      * ponto onde o show estava.
      */
     private void retryShowWithNextAccess(Video video, String why) {
-        notePlanRefused(showAccess);
+        notePlanRefused(video, showAccess);
         showAccess++;
-        AccessPlan plan = planFor(showAccess);
+        String plan = nextPlanLabel(showAccess);
         long resumeAt = Math.max(showStartMillis, showTime.get());
         showStartMillis = resumeAt;
         showSeekStart = false;
@@ -4182,9 +4216,9 @@ public final class PlaybackService {
         resolver.invalidate(video.id);
         long gen = showGen.incrementAndGet();
         Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + why
-                + "; tentando de novo com " + plan.label());
+                + "; tentando de novo com " + plan);
         mediaTo(showMedia.get(), MediaState.RECOVERING, "tentativa " + showAttempt + " falhou — " + why
-                + "; tentando de novo com " + plan.label());
+                + "; tentando de novo com " + plan);
         showLoading.set(true);
         showPlaying.set(false);
         showTime.set(resumeAt);
@@ -4193,7 +4227,7 @@ public final class PlaybackService {
         showTotalBytes = 0;
         showTelemetry.set("");
         showBuffer.reset();
-        showStatus.set("Tentando de novo com " + plan.label() + "...");
+        showStatus.set("Tentando de novo com " + plan + "...");
         resetShowSessions();
         resolveShow(video, gen, showAttempt);
     }
@@ -4361,6 +4395,26 @@ public final class PlaybackService {
         }
         Diag.log("play", "Show " + video.id + ": tentativa " + showAttempt + " falhou — " + message);
         mediaTo(showMedia.get(), MediaState.RECOVERING, "tentativa " + showAttempt + " falhou — " + message);
+        // A recusa do servidor de vídeo (HTTP 403/410) também chega pelo player: o
+        // relay já tinha sido aberto e o erro do googlevideo veio depois da espera
+        // pelos primeiros bytes (que é de 40 ms). Nesse caso o que resolve é a
+        // escada de acesso — cookies renovados, outro cliente do YouTube —, e não
+        // a troca de formato: o formato compatível do mesmo plano seria recusado
+        // igual e só somaria mais uma volta inteira à espera.
+        RelaySession failedRelay = showRelay;
+        String relayWhy = failedRelay == null ? null : failedRelay.error();
+        boolean refusedNow = refusedFailure(message, relayWhy);
+        if (refusedNow && canRetryOnline(video)) {
+            showRefused = true;
+            String why = isLinkRefused(message) ? message : relayWhy;
+            if (showAccess + 1 < accessStepCount()) {
+                retryShowWithNextAccess(video, why);
+                return;
+            }
+            notePlanRefused(video, showAccess); // último plano da escada também conta contra a saúde
+            failShow(refusedFailureMessage(video));
+            return;
+        }
         if (frameStarved()) {
             fallbackFromFrameMode(video, message);
             return;
@@ -4697,6 +4751,28 @@ public final class PlaybackService {
     }
 
     /**
+     * A falha conta como recusa do servidor de vídeo (HTTP 403/410)? Olha o
+     * texto do erro do player e o erro guardado no relay: na internet real a
+     * recusa quase sempre chega pelo player, depois da espera curta pelos
+     * primeiros bytes, e antes isso levava à troca de formato em vez da escada
+     * de acesso (cookies renovados, outro cliente do YouTube).
+     */
+    static boolean refusedFailure(String message, String relayError) {
+        return isLinkRefused(message) || (relayError != null && isLinkRefused(relayError));
+    }
+
+    /**
+     * O prazo total de início vale para o início inteiro, inclusive as
+     * retentativas: só dispara se ainda é o mesmo pedido (token), com o show
+     * ativo e ainda carregando. Cada retentativa incrementa showGen — a
+     * comparação por gen desarmava o prazo na primeira e a escada podia passar
+     * de 50 s.
+     */
+    static boolean deadlineApplies(long token, long currentToken, boolean active, boolean loading) {
+        return token == currentToken && active && loading;
+    }
+
+    /**
      * O texto indica que o servidor de vídeo recusou o link (HTTP 403/410) ou
      * que o YouTube pediu verificação anti-bot? Nesses casos vale repetir a
      * resolução com cookies renovados e outro cliente do YouTube.
@@ -4715,17 +4791,47 @@ public final class PlaybackService {
         return broker != null ? broker.steps() : accessSteps();
     }
 
-    /** O servidor de vídeo recusou o link do plano deste passo: conta contra a saúde dele. */
-    private void notePlanRefused(int access) {
+    /**
+     * Plano que de fato produziu o link deste passo: o que o broker usou na
+     * última resolução deste vídeo. Com o hedge quem resolve é o primeiro plano
+     * saudável da ordem, e o índice da escada pode não ser o dele (o plano
+     * grudado muda a escada) — marcar pelo índice recusava o plano errado, o
+     * plano grudado continuava na frente e era resolvido de novo, recusado de
+     * novo, até a escada acabar. Sem broker, é o plano do passo.
+     */
+    private AccessPlan usedPlan(Video video, int access) {
+        if (broker != null && video != null) {
+            AccessPlan won = broker.lastWonPlan(video.id);
+            if (won != null) {
+                return won;
+            }
+        }
+        return planFor(access);
+    }
+
+    /**
+     * Nome do plano que o próximo passo vai tentar: com o broker, o primeiro da
+     * ordem de tentativa agora (o hedge começa por ele; o plano recusado já foi
+     * para o fim); sem broker, o plano do passo.
+     */
+    private String nextPlanLabel(int access) {
         if (broker != null) {
-            broker.noteRefused(planFor(access));
+            return SourceBroker.labelOf(broker.planOrder().get(0));
+        }
+        return planFor(access).label();
+    }
+
+    /** O servidor de vídeo recusou o link do plano usado neste passo: conta contra a saúde dele. */
+    private void notePlanRefused(Video video, int access) {
+        if (broker != null) {
+            broker.noteRefused(usedPlan(video, access));
         }
     }
 
-    /** O vídeo começou a tocar com o plano deste passo: se não é o padrão, ele vira o plano preferido. */
-    private void notePlanPlayed(int access) {
+    /** O vídeo começou a tocar com o plano usado neste passo: se não é o padrão, ele vira o plano preferido. */
+    private void notePlanPlayed(Video video, int access) {
         if (broker != null) {
-            broker.noteWorked(planFor(access));
+            broker.noteWorked(usedPlan(video, access));
         }
     }
 
@@ -4741,7 +4847,14 @@ public final class PlaybackService {
      */
     private ResolvedStream resolveFor(Video video, int quality, boolean compatible,
                                       java.util.function.BooleanSupplier cancelled, int access) {
-        if (access <= 0 && broker != null) {
+        if (broker != null) {
+            // Com o broker, TODO passo de acesso passa pelo hedge: o plano que
+            // recusou o link já foi marcado (notePlanRefused) e vai para o fim da
+            // ordem, e os planos saudáveis entram em paralelo (um a cada 1,2 s),
+            // valendo o primeiro que resolver. Antes, a partir do passo 1, cada
+            // plano era tentado sozinho e em série — cookies renovados + três
+            // clientes, cada um com o caminho rápido e o completo —, e essa
+            // escada somava dezenas de segundos até o vídeo começar.
             return broker.resolveBest(video, quality, compatible, cancelled);
         }
         AccessPlan plan = planFor(access);

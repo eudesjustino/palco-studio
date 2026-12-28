@@ -201,6 +201,22 @@ public final class YtDlpStreamResolver implements StreamResolver {
         if (cached != null && cached.valid()) {
             return cached.toStream(video, key);
         }
+        // O preparo resolveu o vídeo numa altura e o clique no show pediu outra
+        // (a altura inicial depende da velocidade medida): a URL resolve o mesmo
+        // vídeo em qualquer altura, então reaproveita a entrada válida do mesmo
+        // perfil e plano — e com ela a mesma chave do cache local, onde a janela
+        // de partida do preparo já está guardada. Sem isto o clique rodaria o
+        // yt-dlp de novo (segundos) e os primeiros bytes viriam da rede.
+        String suffix = (compatible ? "@compat" : "") + (p.standard() ? "" : "@" + p.slug());
+        String otherKey = bestOtherHeight(cache.keySet(), video.id, maxHeight, suffix);
+        if (otherKey != null) {
+            CachedUrls other = cache.get(otherKey);
+            if (other != null && other.valid()) {
+                Diag.log("ytdlp", "Vídeo " + video.id + ": reaproveitando a resolução já feita ("
+                        + otherKey + ") para o pedido " + key);
+                return other.toStream(video, otherKey);
+            }
+        }
 
         Pending created = new Pending();
         Pending existing = inflight.putIfAbsent(key, created);
@@ -230,6 +246,50 @@ public final class YtDlpStreamResolver implements StreamResolver {
 
     static String cacheKey(String videoId, int maxHeight, boolean compatible) {
         return videoId + "@" + maxHeight + (compatible ? "@compat" : "");
+    }
+
+    /**
+     * Chave de cache de outra altura já resolvida para o mesmo vídeo, mesmo
+     * perfil (normal/compatível) e mesmo plano ({@code suffix}). Prefere a menor
+     * altura que ainda atende ao pedido ({@code >= maxHeight}); se nenhuma
+     * atende, a maior disponível. {@code null} quando não há outra altura.
+     */
+    static String bestOtherHeight(Set<String> keys, String videoId, int maxHeight, String suffix) {
+        String prefix = videoId + "@";
+        String best = null;
+        int bestHeight = -1;
+        for (String k : keys) {
+            if (k == null || !k.startsWith(prefix) || !k.endsWith(suffix)
+                    || k.length() <= prefix.length() + suffix.length()) {
+                continue;
+            }
+            int h;
+            try {
+                h = Integer.parseInt(k.substring(prefix.length(), k.length() - suffix.length()));
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            if (best == null) {
+                best = k;
+                bestHeight = h;
+                continue;
+            }
+            boolean hCovers = h >= maxHeight;
+            boolean bCovers = bestHeight >= maxHeight;
+            if (hCovers != bCovers) {
+                if (hCovers) {
+                    best = k;
+                    bestHeight = h;
+                }
+            } else if (hCovers && h < bestHeight) {
+                best = k;
+                bestHeight = h;
+            } else if (!hCovers && h > bestHeight) {
+                best = k;
+                bestHeight = h;
+            }
+        }
+        return best;
     }
 
     /** Seletor de formato do yt-dlp: padrão (melhor qualidade) ou compatível (MP4 H.264 único). */

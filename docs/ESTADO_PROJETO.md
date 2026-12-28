@@ -1,6 +1,6 @@
 # Palco Studio — Estado do projeto
 
-Última atualização: 2026-12-27 · Versão atual: **1.0.0**
+Última atualização: 2026-12-28 · Versão atual: **1.0.0**
 
 ## Objetivo
 
@@ -191,6 +191,39 @@ Resultados no sandbox (jar empacotado, Xvfb 1600×1000, PulseAudio com saída nu
 - **Telão**: primeiro quadro do vídeo armado visível na captura (`03-telao.png`), áudio no sink-input do PulseAudio (`float32le 1ch 44100Hz`), telemetria da aba "Ao vivo" normal.
 
 Limites honestos: (1) o "começar no mais leve e subir" só vale até onde a altura inicial já adapta pela rede — o clique num vídeo que não está preparado ainda paga a resolução do yt-dlp; (2) o resolvedor de link continua sendo o yt-dlp (um resolvedor dentro do processo não foi feito); (3) no harness falso o preparo leva ~300 ms porque o yt-dlp falso dorme 250 ms — com o yt-dlp real o preparo é ~1,9 s, mas acontece antes do clique.
+
+### v1.0.0 — início do show: prazo total valendo até o fim, recusa reconhecida pelo player e escada de acesso em paralelo (28/12/2026)
+
+Pedidos do usuário: "revise o código com mais perícia algo ainda está errado o video demora muito pra iniciar está demorando quase 50s" (com a foto da aba "Ao vivo" mostrando "Tentando outro formato de vídeo...", "Preparando show...", telemetria "1920×1080 · DASH (vídeo mp4 + áudio mp4) · 1080p (automática)"), "não pode existir demora para carregar os primeiros bytes do video" e "clicou em toca show já deve carregar o video".
+
+Defeitos encontrados (revisão do caminho de início do show):
+- **Prazo total de início (25 s) desarmado na primeira retentativa**: `armShowDeadline(gen)` comparava `gen != showGen.get()` no disparo do Timeline, e toda retentativa (`handleShowFailure` → outro formato, `retryShowWithNextAccess`, `retryShowInSeekMode`, `fallbackFromFrameMode`, `retryShowLocalFile`) incrementa `showGen`. O prazo valia só até a primeira falha e a escada (2 formatos + cookies renovados + 3 clientes, cada resolução rodando o yt-dlp) podia somar mais de 50 s. A prévia não tinha o defeito (as retentativas mantêm `previewGen`).
+- **Recusa do googlevideo (HTTP 403/410) que chega pelo erro do player não entrava na escada de acesso**: `resolveShow` espera só 40 ms pelos primeiros bytes (`RELAY_START_WAIT_MS`); na internet real o 403 chega depois, o player abre o relay e reporta erro ("O player reportou erro ao reproduzir o vídeo.") → `handleShowFailure` não reconhecia a recusa e ia para a tentativa 1 ("Tentando outro formato de vídeo...", compatível), que é recusada igual pelo mesmo plano. Idem na prévia.
+- **Escada de acesso serial a partir do passo 1**: `resolveFor(..., access > 0)` chamava um único plano por vez (`planFor(access)` → `resolver.resolveQuality(..., plan)`), sem o hedge do passo 0 (`broker.resolveBest`, próximo plano após 1,2 s).
+- **Plano recusado marcado pelo índice errado da escada**: `notePlanRefused(access)` usava `planAt(access)`, mas a escada (`ladder()`) põe o plano grudado (o último que resolveu) na frente — depois que o plano "cookies" resolvia o link ele virava grudado e a escada mudava; a recusa do link desse plano marcava o passo 1 (o padrão) e não o cookies, que continuava na frente do hedge e era resolvido e recusado de novo até a escada acabar.
+- **Player armado (cue) quase nunca armava fora do harness**: `armCueWithRelay` esperava os primeiros bytes com `RELAY_START_WAIT_MS = 40 ms`; na internet real os primeiros bytes levam 100–400 ms.
+- **Clique sem aproveitar a resolução do preparo quando a altura pedia outra**: a chave do cache do resolvedor inclui a altura (`videoId@altura`), e a altura inicial depende da velocidade medida; se o preparo resolveu em 1080p e o clique pediu 720p, o cache não casava, o yt-dlp rodava de novo (~2 s) e a janela de partida (outra chave no cache local) não era aproveitada.
+- **`prioritizePrep(video)` nunca era chamado**: o vídeo clicado não passava na frente no preparo.
+
+O que mudou (`PlaybackService`, `YtDlpStreamResolver`, `SourceBroker`):
+- **Prazo total vale para o início inteiro**: `armShowDeadline()` sem parâmetro; o disparo usa a função pura `deadlineApplies(token, currentToken, active, loading)` — só um pedido novo (outro token), "começou a tocar" (`showLoading=false`) ou o show encerrado encerram a contagem; as retentativas mantêm o token.
+- **Recusa reconhecida pelo erro do player**: `refusedFailure(message, relayError)` (função pura) olha o texto do erro do player e o `relay.error()`; em `handleShowFailure` e `handlePreviewFailure` a recusa vai para a escada de acesso (`retryShowWithNextAccess`/`retryPreviewWithNextAccess`) em vez da troca de formato; no último passo marca o plano recusado e mostra `refusedFailureMessage`/`refusedPreviewMessage`.
+- **Escada em hedge**: com broker, `resolveFor` usa `broker.resolveBest` em todos os passos (o plano recusado já foi para o fim pela saúde; os saudáveis entram em paralelo a cada 1,2 s; vale o primeiro que resolver).
+- **Plano recusado é o que realmente resolveu**: `SourceBroker.lastWonPlan(videoId)` guarda o plano vencedor de cada resolução; `usedPlan(video, access)` devolve esse plano para `notePlanRefused`/`notePlanPlayed` (sem broker, o plano do passo). `nextPlanLabel(access)` usa o primeiro plano da ordem de tentativa para o texto "tentando de novo com …" (o rótulo passa a bater com o plano tentado).
+- **Player armado espera os primeiros bytes**: `CUE_READY_WAIT_MS = 2_500` em `armCueWithRelay` (roda em segundo plano; o clique só despausa).
+- **Resolução reaproveitada entre alturas**: `YtDlpStreamResolver.bestOtherHeight(keys, videoId, maxHeight, suffix)` (função pura) — se a chave exata não está no cache, usa a entrada válida do mesmo vídeo, mesmo perfil e mesmo plano (menor altura ≥ pedida, senão a maior) e devolve o stream com a chave dessa entrada, para o relay achar a janela de partida já no cache local.
+- **Clique prioriza o preparo**: `startShowAt` e `playPreview` chamam `prioritizePrep(video)`.
+- **Testes novos**: `LinkAccessTest` +2 (`refusedFailure`, `deadlineApplies`), `YtDlpStreamResolverTest` +1 (`bestOtherHeight`), `SourceBrokerTest` +1 (`recusaDoLinkMarcaOPlanoQueRealmenteResolveu`). Suíte: **406 testes, 54 classes, 0 falhas, 0 pulados** (eram 402/54).
+- **Teste instável corrigido**: `CircuitBreakerTest.parametrosInvalidosSaoCorrigidosParaOMinimo` usava o relógio real com descanso de 1 ms e falhava conforme a carga da máquina (o descanso vencia entre as duas chamadas); passou a usar relógio injetado.
+
+Resultados no sandbox (harness falso: yt-dlp falso que dorme 250 ms e servidor local com cenários `refuseclient`/`refuse`/`refuseall`; dados em `/tmp/palco-f51-data` a `/tmp/palco-f53-data`; logs e capturas em `/home/ubuntu/palco-evidencias-s28`):
+- **Antes (bb3d4d8, app f50), `refuseclient`**: clique → tentativa 0 DASH → relay 403 → erro do player 557 ms → tentativa 1 "outro formato" (compatível) → erro do player 780 ms → "Não foi possível tocar … online" em 1,8 s, **sem** entrar na escada de acesso.
+- **Depois, `refuseclient` (vidREFCLI01)**: padrão resolvido do cache (0–19 ms) → relay 403 → "tentando de novo com os cookies do navegador renovados" (313–337 ms) → recusado → "tentando de novo com outro cliente do YouTube (default,-tv_samsung)" (282–284 ms) → HTTP 206 → **começou a tocar 1,70–2,27 s após o pedido** (3 execuções).
+- **Depois, `refuseall` (vidREFALL01)**: os 5 planos recusados em sequência (283–299 ms cada) → "Show encerrado com erro: O YouTube recusou o link de … (HTTP 403)…" em **2,41 s** (com o prazo total de 25 s valendo até o fim; antes a escada podia passar de 50 s).
+- **Clique com o player armado**: 89 ms e 204 ms (Fila, item preparado, `despausado 41–77 ms após o clique`); 155 ms com o cenário `slowfirst` (primeiros bytes do servidor atrasados em 1,2 s: o preparo levou 1,5 s, o player armou 20 ms depois do preparo e o clique só despausou).
+- **Suíte**: 406 testes, 54 classes, 0 falhas.
+
+Limites honestos: (1) o início em até 1 s vale para o vídeo já preparado/armado (o preparo acontece antes do clique); um vídeo nunca preparado ainda paga a resolução do yt-dlp (~1,9 s com o real) mais os primeiros bytes da rede; (2) na internet real cada degrau da escada de acesso custa uma resolução do yt-dlp (~1,9 s), com hedge a cada 1,2 s; o harness mede ~0,3 s por degrau; (3) o resolvedor de link continua sendo o yt-dlp (resolvedor dentro do processo não foi feito).
 
 ### v1.0.0 — qualidade automática destravada, resolução em uso na tela do operador e troca de qualidade sem engasgo no áudio (28/12/2026)
 
@@ -612,7 +645,7 @@ O que mudou:
 - Configurações: `AppSettings.settingsRevision` (2) — arquivos anteriores são migrados uma vez (avanço automático desligado).
 
 ## Testes e validação
-- `mvn -q -o test`: 402 testes, 0 falhas, 54 classes (a lista de todas as classes de teste está em `docs/ARQUITETURA.md`, seção 9; no sandbox e no GitHub Actions, com libmpv instalado pelo passo "Instalar libmpv e ffmpeg" do `ci.yml`, 0 pulados).
+- `mvn -q -o test`: 406 testes, 0 falhas, 54 classes (a lista de todas as classes de teste está em `docs/ARQUITETURA.md`, seção 9; no sandbox e no GitHub Actions, com libmpv instalado pelo passo "Instalar libmpv e ffmpeg" do `ci.yml`, 0 pulados).
 - Validação do áudio no libmpv: ver a seção v1.0.0 — áudio do motor libmpv (prévia 360 ms, show 637 ms, handoff 592 ms; `saída de áudio: pulse (aac)` nos três; RMS 625/1483/1482 no monitor; `MpvPlayerSessionTest` 14 testes).
 - Validação do início mais rápido: ver a seção v1.0.0 — início mais rápido (yt-dlp real 3,99 s → 1,89 s com `player_skip`, mesmo formato 137+140; busca prepara os 3 primeiros; prévia 569 ms e show 563 ms com `primeiros bytes no buffer em 25 ms / 2 ms`; `YtDlpStreamResolverFastPathTest` 3 testes).
 - Validação do preparo preditivo e do player armado: ver a seção v1.0.0 — preparo preditivo, selos e player armado (busca com `● Pronto` em 285–346 ms por vídeo; Fila com o próximo armado em 16 ms; cliques armados em 85–158 ms na Fila e 94–96 ms na busca, contra 548 ms antes; clique não armado em 450 ms; rearme do próximo após ESC em 2–4 ms; `PrepQueueTest` 10, `StartWindowTest` 4, `CueRulesTest` 6).

@@ -131,11 +131,18 @@ class CircuitBreakerTest {
 
     @Test
     void parametrosInvalidosSaoCorrigidosParaOMinimo() {
-        CircuitBreaker b = new CircuitBreaker(0, 0, null);
+        // Relógio injetado: com o relógio real, 1 ms de descanso às vezes já tinha
+        // vencido entre as duas chamadas e o teste falhava conforme a carga da máquina.
+        long[] now = {1_000L};
+        CircuitBreaker b = new CircuitBreaker(0, 0, () -> now[0]);
         assertEquals(1, b.failureThreshold());
         assertEquals(1, b.openMs());
         b.recordFailure();
         assertEquals(CircuitBreaker.State.OPEN, b.state());
         assertFalse(b.allow(), "com descanso de 1 ms, ainda recusa no mesmo instante");
+        now[0] += 2;
+        assertTrue(b.allow(), "vencido o descanso, passa um pedido de teste");
+        assertEquals(CircuitBreaker.State.HALF_OPEN, b.state());
+        assertFalse(b.allow(), "meio aberto com o teste em andamento recusa outro pedido");
     }
 }
